@@ -927,3 +927,13 @@ html[data-theme="dark"] .cnt-badge.hot{background:#3a1416;color:#ffa2a2;border-c
   /* 排序下拉是交互控件，纸上没意义；次数徽标保留（纸上也要看得出哪题老错） */
   .sort-select{display:none}
 }
+
+/* v3.33.0 窄屏列表行：已订正行多了「放回待订正」按钮，三个按钮横排会把题干挤成竖排。
+   规则：题型标签 + 题干占一行（题干最多两行），按钮整体换到下一行。 */
+@media (max-width:560px){
+  .list .row{flex-wrap:wrap;align-items:flex-start;row-gap:8px}
+  .list .row .grow{flex:1 1 auto;min-width:55%}
+  .list .row .qtext{white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+  .list .row .btn{flex:0 0 auto;margin-left:0}
+  .list .row .tag{flex:none;align-self:flex-start}
+}

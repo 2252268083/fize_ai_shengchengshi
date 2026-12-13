@@ -44,6 +44,47 @@
     }
     return arr;
   }
+  /* v3.34.0 选项乱序：不重排字母，只重排「显示位置」。
+     内部一律沿用原字母（答案、选项备注、判分比对全绑原字母），屏幕上位置标签按显示顺序重新编号，
+     所以只需要一张「显示位 → 原下标」的排列表。排列用「题 key + 会话种子」确定性洗牌：
+     刷新、断点续做、翻回上一题，同一题的排列都不变，已选/正确答案不会因为重绘而漂移。 */
+  function hashStr(s) {
+    var h = 2166136261, i;
+    for (i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = (h * 16777619) >>> 0; }
+    return h >>> 0;
+  }
+  function seededShuffleIdx(n, seedStr) {
+    var idx = [], i;
+    for (i = 0; i < n; i++) idx.push(i);
+    var s = hashStr(seedStr) || 1;
+    for (i = n - 1; i > 0; i--) {
+      /* xorshift32：同一种子必然跑出同一排列，Math.random 做不到可复现 */
+      s ^= s << 13; s >>>= 0; s ^= s >>> 17; s ^= s << 5; s >>>= 0;
+      var j = s % (i + 1);
+      var t = idx[i]; idx[i] = idx[j]; idx[j] = t;
+    }
+    return idx;
+  }
+  function optPermRaw(q, on, seed) {
+    var n = (q && q.o && q.o.length) || 0, idx = [], i;
+    for (i = 0; i < n; i++) idx.push(i);
+    /* 判断题的「正确 / 错误」顺序本身有语义，打乱只会把人绕晕；选项 ≤1 个同理 */
+    if (!on || n < 2 || q.t === 'judge') return idx;
+    return seededShuffleIdx(n, q.key + '@' + (seed || 0));
+  }
+  function optPermOf(q) { return optPermRaw(q, sess && sess.optShuffle, sess && sess.optSeed); }
+  /* 原字母串 → 屏幕标签串（按显示顺序升序）。例：原答案 C 被排到显示第 1 位 → 显示 'A' */
+  function dispTagRaw(q, str, on, seed) {
+    var s2 = (str || '').toUpperCase();
+    if (!s2) return '';
+    var perm = optPermRaw(q, on, seed), out = [];
+    perm.forEach(function (origI, dispI) {
+      if (s2.indexOf(letterAt(origI)) >= 0) out.push(letterAt(dispI));
+    });
+    return out.join('') || s2;
+  }
+  function dispTag(q, str) { return dispTagRaw(q, str, sess && sess.optShuffle, sess && sess.optSeed); }
+
   function byPaperNo(a, b) {
     if (a.pid !== b.pid) return a.pid < b.pid ? -1 : 1;
     return a.n - b.n;
@@ -59,6 +100,7 @@
     d.wrong = d.wrong || {};
     d.wrongFixed = d.wrongFixed || {};   /* 已订正的题留的累计次数底账（v3.15.0），不计入错题本 */
     d.wrongGone = d.wrongGone || {};     /* v3.32.0 手动移除的墓碑：自愈补录时跳过，避免「移除了又被补回来」 */
+    d.wrongDone = d.wrongDone || {};     /* v3.33.0 已订正档案：答对即从待订正移出，记录留在这里可回顾 */
     d.spot = d.spot || {};       /* v3.24.0 待抽查池：慢答/难题答对也进池，见 SPOT_CFG */
     d.fav = d.fav || {};
     d.notes = d.notes || {};     /* 逐题笔记：{'T#123': {t:'正文', at, up}}，随备份导出/导入 */
@@ -89,13 +131,15 @@
   /* v3.32.0 错题自愈：主记录（db.wrong）丢了、但订正底账（db.wrongFixed）还在的题，
      说明「这题确实错过、只是答对时被旧逻辑从错题本删掉了」。重新补回主记录，
      cnt 取订正前的累计错次数，保证错题本不会因为后来答对而整条消失。
-     手动「移除」会写 db.wrongGone 墓碑，这里跳过，不会把用户主动清掉的题补回来。 */
+     手动「移除」会写 db.wrongGone 墓碑，这里跳过，不会把用户主动清掉的题补回来。
+     v3.33.0 起答对会把题移进 db.wrongDone（已订正档案），那是正常归档不是丢失，所以跳过；
+     只有「既不在待订正、也不在档案、还没墓碑」的才补——这部分是旧版本留下的孤儿数据。 */
   function healWrong() {
     var added = 0;
     Object.keys(db.wrongFixed || {}).forEach(function (k) {
       var f = db.wrongFixed[k] || {};
       var q = QMAP[k];
-      if (!q || db.wrong[k] || db.wrongGone[k]) return;
+      if (!q || db.wrong[k] || db.wrongGone[k] || db.wrongDone[k]) return;
       db.wrong[k] = {
         pid: f.pid || q.pid, n: f.n || q.n,
         at: f.at || Date.now(), last: f.at || Date.now(),
@@ -106,7 +150,6 @@
     if (added) save();
     return added;
   }
-  healWrong();
 
   function pstate(pid) {
     var s = db.papers[pid];
@@ -381,7 +424,11 @@
       idx: Math.min(ms.idx || 0, list.length - 1),
       st: st, ms: ms, persist: true, startAt: Date.now(), pending: {},
       deadline: mode === 'exam' ? ms.deadline : 0, limit: examLimit(list.length),
-      random: !!ms.random, done: false
+      random: !!ms.random, done: false,
+      /* 模块会话没定过（新模块）就跟随全局偏好：用户在整套模拟里开了乱序，
+         切到多选题不该被悄悄关掉；自己点过开关的模块以模块自己的为准 */
+      optShuffle: (ms.optShuffle == null ? !!db.settings.optShuffle : !!ms.optShuffle),
+      optSeed: ms.optSeed || (ms.optSeed = Date.now() % 1000000000)   /* 同一模块会话内排列固定 */
     };
     route = 'quiz';
     render();
@@ -462,7 +509,9 @@
       persist: !!persistOpt, tempKey: tempKey || null, startAt: Date.now(), pending: {},
       deadline: mode === 'exam' ? Date.now() + limitSec * 1000 : 0,
       limit: limitSec, done: false, weighted: !!opts.weighted,
-      random: !!random, mixJump: !!opts.mixJump
+      random: !!random, mixJump: !!opts.mixJump,
+      optShuffle: (opts.optShuffle == null ? !!db.settings.optShuffle : !!opts.optShuffle),
+      optSeed: opts.optSeed || (Date.now() % 1000000000)   /* 选项乱序的洗牌种子 */
     };
     if (tempKey) { db.temp = null; save(); }  /* 新题组替换旧断点 */
     route = 'quiz';
@@ -483,6 +532,24 @@
     }
     render();
     toast(randomize ? '已切换：后面的题随机出' : '已切换：后面的题按顺序出');
+  }
+
+  /* 选项乱序开关：和「随机 / 顺序」同级，只是洗的是选项而不是题序 */
+  function applyOptOrder(on) {
+    if (!sess) return;
+    sess.optShuffle = !!on;
+    /* 每次开启都换种子＝重新洗一遍；关掉时种子留着，再开还是老排列（想再变一次就再点） */
+    if (on) sess.optSeed = ((Date.now() % 1000000000) ^ (Math.floor(Math.random() * 997) + 1)) >>> 0;
+    /* 记成全局偏好：换模块、下次开新练习都按这个来，不用每次重开 */
+    db.settings.optShuffle = !!on;
+    if (sess.persist && sess.ms) {
+      sess.ms.optShuffle = sess.optShuffle;
+      sess.ms.optSeed = sess.optSeed;
+    }
+    save();
+    if (sess.tempKey) persistPos();   /* 临时题组：断点里也记一份，续做时排列不变 */
+    render();
+    toast(on ? '已切换：选项随机排（判断题不打乱）' : '已切换：选项按原顺序');
   }
 
   function openPaper(pid, mode) {
@@ -512,6 +579,7 @@
         order: sess.qs.map(function (q) { return q.key; }), idx: sess.idx,
         answers: sess.answers, flags: sess.flags, deadline: sess.deadline || 0,
         random: !!sess.random, at: Date.now(),
+        optShuffle: !!sess.optShuffle, optSeed: sess.optSeed || 0,
         limit: sess.limit || 0, weighted: !!sess.weighted,   /* 断点续做要保住限时与配分口径 */
         tally: sess.tally || {},   /* 已计过错的题：续做交卷时不再重复加次数 */
         repeats: sess.repeats || {}   /* v3.20.0 插队计数：续做后同一道题仍最多再插 3 次 */
@@ -541,6 +609,8 @@
       persist: true, tempKey: t.key, startAt: Date.now(), pending: {},
       deadline: t.deadline || 0, limit: t.limit || examLimit(qs.length), done: false,
       weighted: !!t.weighted, random: !!t.random, tally: t.tally || {},
+      optShuffle: (t.optShuffle == null ? !!db.settings.optShuffle : !!t.optShuffle),
+      optSeed: t.optSeed || 0,
       repeats: t.repeats || {}   /* v3.20.0 插队计数续上 */
     };
     route = 'quiz';
@@ -581,7 +651,8 @@
      db.wrongFixed[key] = {c:订正前累计错次数, at:订正时间, pid, n}：答对时记一笔订正（v3.21.1 起题仍留在错题本），
      用于统计「累计错过多少次」，不影响错题本本身。 */
   function wrongCnt(q) {
-    var w = db.wrong[q.key || q];
+    var k2 = q.key || q;
+    var w = db.wrong[k2] || (db.wrongDone || {})[k2];   /* v3.33.0 已订正档案里也记着累计错次数 */
     return w ? (w.cnt || 1) : 0;
   }
   /* 错题本里所有题的累计次数之和（不含已订正） */
@@ -605,7 +676,30 @@
     var now = Date.now();
     /* v3.24.0 抽查池里的题答错：出池进度清零（答错＝没掌握，重新攒快且对） */
     if (db.spot && db.spot[q.key]) { db.spot[q.key].pass = 0; db.spot[q.key].last = now; }
+    /* v3.33.0 已订正的题又答错：从档案移回待订正。累计次数接着旧账算（不重置成 1），
+       首次答错时间沿用档案里的——「错过几次」必须是一本完整的账。 */
+    var done = db.wrongDone[q.key];
+    if (!w && done) {
+      delete db.wrongDone[q.key];
+      /* 题回到待订正，它的累计错次数已落在 cnt 里，底账不再单独留一份（否则统计会重复） */
+      delete db.wrongFixed[q.key];
+      delete db.wrongGone[q.key];   /* 又错了，撤掉墓碑，允许它正常自愈 */
+      db.wrong[q.key] = {
+        pid: done.pid || q.pid, n: done.n || q.n,
+        at: done.at || now, last: now,
+        cnt: (done.cnt || 1) + 1,
+        fixN: done.fixN || 0, fixAt: done.fixAt || 0
+      };
+      if (sess) {
+        sess.tally = sess.tally || {}; sess.tally[q.key] = 1;
+        if (sess.fixed) delete sess.fixed[q.key];   /* 又错了：本场下次答对要重新记一次订正 */
+      }
+      save();
+      paintNav();
+      return db.wrong[q.key].cnt;
+    }
     if (!w) {
+      delete db.wrongGone[q.key];   /* 又答错了：撤掉墓碑，让它正常回到错题本 */
       db.wrong[q.key] = { pid: q.pid, n: q.n, at: now, last: now, cnt: 1 };
       if (sess) { sess.tally = sess.tally || {}; sess.tally[q.key] = 1; }
       save();
@@ -616,6 +710,7 @@
     /* 同一场会话同一题只计一次：练习模式是「选错即记」，交卷时还会扫一遍全卷，
        不去重就会把一次错记成两次。断点续做的会话把 tally 一起存了，退出重进也不会重记。 */
     if (sess && sess.tally && sess.tally[q.key]) return w.cnt || 1;
+    if (sess && sess.fixed) delete sess.fixed[q.key];   /* 又错了：本场下次答对要重新记一次订正 */
     w.cnt = (w.cnt || 1) + 1;
     w.last = now;
     if (sess) { sess.tally = sess.tally || {}; sess.tally[q.key] = 1; }
@@ -623,31 +718,83 @@
     paintNav();   /* v3.16.0 同上：重复答错次数变化也实时反映到顶栏 */
     return w.cnt;
   }
-  /* v3.21.1 答对不再自动移出错题本：进过本子的题会一直留着，
-     答对只往订正底账（wrongFixed）记一次次数，确认掌握了用错题本行的「移除」手动清。
+  /* v3.33.0 答对＝订正完成：题从「待订正」移出，档案 db.wrongDone 留一条记录
+     （错几次、订正几次、什么时候订正的），错题本切到「已订正」就能回顾。
+     以后再答错，addWrong 会自动把它从档案移回待订正、次数接着累加。
      同一场会话同一题只记一次订正（插队重练 + 交卷扫描会重复命中同一题）。 */
   function correctMark(q) {
+    var now = Date.now();
     var w = db.wrong[q.key];
-    /* v3.32.0 兜底：本场答错过（tally 有记录）但主记录不在（被手动移除或旧逻辑删掉），
-       先把「错过」补回错题本再记订正——不让记录凭空消失 */
-    if (!w && sess && sess.tally && sess.tally[q.key] && QMAP[q.key]) {
-      db.wrong[q.key] = { pid: q.pid, n: q.n, at: Date.now(), last: Date.now(), cnt: 1 };
-      delete db.wrongGone[q.key];
-      w = db.wrong[q.key];
-      paintNav();
+    /* 兜底：本场答错过（tally 有记录）但主记录不在、档案里也没有，
+       直接把「错过并已订正」落进档案，别让这件事凭空消失 */
+    if (!w) {
+      if (sess && sess.tally && sess.tally[q.key] && QMAP[q.key] && !db.wrongDone[q.key]) {
+        db.wrongDone[q.key] = { pid: q.pid, n: q.n, at: now, last: now, cnt: 1, fixAt: now, fixN: 1 };
+        db.wrongFixed[q.key] = { c: 1, at: now, pid: q.pid, n: q.n };
+        delete db.wrongGone[q.key];
+        save();
+        paintNav();
+      }
+      return;                                  /* 不在错题本：答对无事可做 */
     }
-    if (!w) return;                            /* 不在错题本：答对无事可做 */
     if (sess && sess.fixed && sess.fixed[q.key]) return;
     if (sess) { sess.fixed = sess.fixed || {}; sess.fixed[q.key] = 1; }
-    var f = db.wrongFixed[q.key];
-    db.wrongFixed[q.key] = {
-      c: (f ? f.c || 0 : 0) + (w.cnt || 1),
-      at: Date.now(), pid: q.pid, n: q.n
+    var old = db.wrongDone[q.key];
+    var cnt = w.cnt || 1;
+    db.wrongDone[q.key] = {
+      pid: w.pid || q.pid, n: w.n || q.n,
+      at: w.at || now, last: w.last || now,
+      cnt: Math.max(cnt, old ? (old.cnt || 0) : 0),
+      fixAt: now,
+      fixN: (old ? (old.fixN || 0) : 0) + (w.fixN || 0) + 1
     };
-    w.lastFix = Date.now();                    /* 错题行显示「已订正 n 次」用 */
+    /* 底账（兼容旧统计与备份合并）：c 记「累计错几次」，不是把每轮次数相加，避免重复统计 */
+    db.wrongFixed[q.key] = { c: db.wrongDone[q.key].cnt, at: now, pid: q.pid, n: q.n };
+    delete db.wrong[q.key];                    /* 关键：移出待订正 */
+    delete db.wrongGone[q.key];
     save();
-    /* 顶栏计数不变——题还在错题本里 */
+    paintNav();                                /* 顶栏「错题本(N)」跟着 -1 */
   }
+  /* v3.33.0 老数据迁移：v3.32.0 里答对的题留在 db.wrong（只记了 wrongFixed 底账），
+     按新规则它们属于「已订正」。加载时统一挪进档案，用户打开就能看到干净的待订正列表。
+     addWrong 回退旧题时会删掉 wrongFixed，所以「wrong 与 wrongFixed 同时存在」只可能是旧数据。 */
+  function migrateWrongDone() {
+    var moved = 0;
+    Object.keys(db.wrong).forEach(function (k) {
+      var w = db.wrong[k], f = db.wrongFixed[k];
+      if (!w || !f || !QMAP[k]) return;
+      /* 订正之后又答错过（last 晚于订正时间）：这题还在待订正里，不能归档。
+         它的累计次数已经落在 cnt 里，底账单独留着会让两处统计重复，顺手删掉。 */
+      if ((w.last || 0) > (f.at || 0)) { delete db.wrongFixed[k]; return; }
+      db.wrongDone[k] = {
+        pid: w.pid, n: w.n, at: w.at || f.at || Date.now(), last: w.last || f.at || Date.now(),
+        cnt: Math.max(w.cnt || 1, f.c || 1), fixAt: f.at || w.lastFix || Date.now(),
+        fixN: Math.max(1, w.fixN || 0)
+      };
+      delete db.wrong[k];
+      moved++;
+    });
+    if (moved) save();
+    return moved;
+  }
+  /* 同一题既在待订正又在已订正档案里（备份合并、或旧版本异常留下的）：以「待订正」为准，
+     删掉档案那一份——题还没掌握，不该同时显示为已订正。底账一并删除，避免迁移又把它归档回去。 */
+  function dedupeWrong() {
+    var n = 0;
+    Object.keys(db.wrongDone || {}).forEach(function (k) {
+      if (!db.wrong[k]) return;
+      delete db.wrongDone[k];
+      delete db.wrongFixed[k];
+      n++;
+    });
+    if (n) save();
+    return n;
+  }
+  /* 顺序：去重 → 迁移旧数据（答对过的题归档）→ 自愈（补真正丢失的孤儿记录）。
+     迁移必须在自愈前面，否则 healWrong 刚补回来的记录会被 migrateWrongDone 立刻归档，白跑一趟。 */
+  dedupeWrong();
+  migrateWrongDone();
+  healWrong();
 
   /* ---------------- spot 待抽查池（v3.24.0） ----------------
      目的：不只「答错」才重练——答得慢、难题答对，同样说明掌握不牢，
@@ -1046,8 +1193,8 @@
   /* 工具卡：四张。A 布局横排一行，B 布局竖排右栏 */
   function buildToolCards() {
     var wrap = el('div', 'tool-cards');
-    wrap.appendChild(makeMiniCard('📕', 'warn', '错题重练', '已收录 ' + Object.keys(db.wrong).length +
-      ' 道 · 累计错 ' + wrongSum() + ' 次', function () {
+    wrap.appendChild(makeMiniCard('📕', 'warn', '错题重练', '待订正 ' + Object.keys(db.wrong).length + ' 道 · 已订正 ' + Object.keys(db.wrongDone || {}).length +
+      ' 道 · 累计错 ' + (wrongSum() + fixedSum()) + ' 次', function () {
       route = 'wrong'; render();
     }));
     wrap.appendChild(makeMiniCard('⭐', 'ok', '我的收藏', '已收藏 ' + Object.keys(db.fav).length + ' 道题', function () {
@@ -1080,7 +1227,8 @@
     }
     [['题库总量', PAPERS.length + ' 套 · ' + ALL.length + ' 题'], ['累计作答', answered + ' 题'],
      ['历史平均分', avg === null ? '—' : avg],
-     ['错题数量', Object.keys(db.wrong).length + ' 题 / 共错 ' + wrongSum() + ' 次']].forEach(function (x) {
+     ['错题数量', '待订正 ' + Object.keys(db.wrong).length + ' 题 / 已订正 ' + Object.keys(db.wrongDone || {}).length +
+       ' 题 / 共错 ' + (wrongSum() + fixedSum()) + ' 次']].forEach(function (x) {
       var k = cloneTpl('tpl-kpi');
       $('span', k).textContent = x[0];
       $('b', k).textContent = x[1];
@@ -1501,6 +1649,15 @@
       btnOrder.title = sess.random ? '当前随机出题，点击改为顺序' : '当前按题号顺序，点击改为随机';
       btnOrder.addEventListener('click', function () { applyOrder(!sess.random); });
     }
+    var btnOpt = $('#btnOpt', node);
+    if (btnOpt) {
+      btnOpt.textContent = sess.optShuffle ? '选项随机' : '选项顺序';
+      btnOpt.classList.toggle('on', !!sess.optShuffle);
+      btnOpt.title = sess.optShuffle
+        ? '当前选项已打乱，点击恢复原顺序（判断题不打乱）'
+        : '当前选项按原顺序，点击随机打乱（判断题不打乱）';
+      btnOpt.addEventListener('click', function () { applyOptOrder(!sess.optShuffle); });
+    }
 
     var opts = $('#qOpts', node);
     var pbars = $('#pbars', node);
@@ -1605,13 +1762,17 @@
         b.classList.toggle('on', sess.pid ? t === sess.mod : t === q.t);
       });
       opts.innerHTML = '';
-      q.o.forEach(function (txt, i) {
-        var L = letterAt(i);
+      /* v3.34.0 选项乱序：perm[显示位] = 原下标。data-letter 保持原字母（判分/备注都靠它），
+         屏幕上的 A/B/C/D 按显示位重新编号——所以只看 DOM 顺序变，内部语义一点不动。 */
+      var perm = optPermOf(q);
+      perm.forEach(function (origI, dispI) {
+        var L = letterAt(origI);        /* 内部字母：答案与选项备注都绑这个 */
+        var tagL = letterAt(dispI);     /* 屏幕上看到的字母：跟着位置走 */
         var o = cloneTpl('tpl-option');
         o.setAttribute('data-letter', L);
-        $('.letter', o).textContent = L;
-        $('.txt', o).textContent = txt;
-        o.addEventListener('click', function () { choose(i); });
+        $('.letter', o).textContent = tagL;
+        $('.txt', o).textContent = q.o[origI];
+        o.addEventListener('click', function () { choose(origI); });
         /* 选项后的「✎」：给这个选项单独记一句（手机端由 CSS 隐藏，只展示已有内容） */
         var pen = el('button', 'opt-note-add', '✎');
         pen.type = 'button';
@@ -1950,7 +2111,7 @@
         var c8 = correctOf(q);
         if (c8 && sess.answers[q.key] !== c8) {
           if (L === c8) { favOnCorrect(q); return; }  /* v3.9.4 答错后点正确答案 → 只收藏不改正 */
-          toast('正确答案是 ' + c8 + '（已标绿），点绿色选项即可收藏'); return;
+          toast('正确答案是 ' + (dispTag(q, c8) || c8) + '（已标绿），点绿色选项即可收藏'); return;
         }
         toast('本题已作答，可「清空本题」后重选'); return;
       }
@@ -1958,12 +2119,12 @@
       if (sess.mode === 'practice') {
         var c = correctOf(q);
         if (c && L === c) {
-          var hadWrong = !!db.wrong[q.key];   /* v3.32.0：答对时也要让用户看见「记录还在」 */
-          correctMark(q);   /* v3.21.1 答对不移出，只记订正底账 */
+          var hadWrong = !!db.wrong[q.key];
+          var hadCnt = hadWrong ? (db.wrong[q.key].cnt || 1) : 0;
+          correctMark(q);   /* v3.33.0 答对＝订正完成：移出待订正，档案留记录 */
           spotOnCorrect(q, sess.mode);   /* v3.24.0 慢答/难题答对也进抽查池 */
           if (hadWrong) {
-            var cw = db.wrong[q.key];
-            toast('✓ 答对了——错题本仍保留本题（累计错 ' + ((cw && cw.cnt) || 1) + ' 次，已记订正）');
+            toast('✓ 答对了——本题已订正移出错题本（累计错过 ' + hadCnt + ' 次），记录留在「已订正」里');
           }
           if (autoNext()) return; // 答对自动下一题
         } else if (c) { addWrong(q); noteOnWrong(q); queueWrongRepeat(q); }
@@ -2050,7 +2211,7 @@
         box.textContent = '✓ 回答正确' + (q.an ? '　📖 ' + q.an : '') + srcTxt;
       } else {
         box.classList.add('bad');
-        var txt = '✗ 回答错误，正确答案：' + c.split('').join(' ');
+        var txt = '✗ 回答错误，正确答案：' + (dispTag(q, c) || c).split('').join(' ');
         /* 第 2 次错起才提示，第一次错不用吓人 */
         var nw = wrongCnt(q);
         if (nw >= 2) txt += '　🔁 本题已错 ' + nw + ' 次';
@@ -2521,8 +2682,11 @@
       var badge = el('span', 'ans-badge ' + (ok ? 'ok' : (c ? 'bad' : 'mid')), ok ? '答对' : (c ? (a ? '答错' : '未作答') : '未收录答案'));
       $('.badge-wrap', item).appendChild(badge);
       $('.rs', item).textContent = q.q;
-      $('.ro-my span', item).textContent = a ? a.split('').join(' ') : '未作答';
-      $('.ro-ck span', item).textContent = c ? c.split('').join(' ') : '—';
+      /* v3.34.0 本场开了选项乱序：回顾里的字母要按当时屏幕上的标签给，否则对不上 */
+      $('.ro-my span', item).textContent = a
+        ? (dispTagRaw(q, a, s.optShuffle, s.optSeed) || a).split('').join(' ') : '未作答';
+      $('.ro-ck span', item).textContent = c
+        ? (dispTagRaw(q, c, s.optShuffle, s.optSeed) || c).split('').join(' ') : '—';
       if (q.an) item.appendChild(el('p', 'r-an', '📖 解析：' + q.an));
       if (q.src) item.appendChild(el('p', 'r-src', '📌 依据：' + q.src));
       return item;
@@ -2571,8 +2735,8 @@
   function escHtml(s) {
     return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   }
-  function buildListHtml(kind, qs) {
-    var title = kind === 'wrong' ? '错题本' : '我的收藏';
+  function buildListHtml(kind, qs, titleOverride) {
+    var title = titleOverride || (kind === 'wrong' ? '错题本' : '我的收藏');
     var rows = qs.map(function (q) {
       var c = correctOf(q);
       var opts = q.o.map(function (o, j) {
@@ -2617,7 +2781,6 @@
   /* ---------------- lists ---------------- */
   function viewList(kind) {
     var node = cloneTpl('tpl-list');
-    var map = kind === 'wrong' ? db.wrong : db.fav;
     var title = kind === 'wrong' ? '错题本' : '我的收藏';
     $('#listTitle', node).textContent = title;
     var desc = $('#listDesc', node);
@@ -2627,17 +2790,27 @@
     var srcFilter = 'all';
     var paperFilter = 'all';   /* v3.32.0 按题库筛选：只看官方题库 / 最后比赛题库的错题 */
     var sortMode = 'time';   /* time=最早错在前（默认）；cnt=错得最多在前；recent=最近错在前 */
+    /* v3.33.0 错题本两个视图：
+       cur = 待订正（db.wrong，答错进来、答对出去）
+       done = 已订正（db.wrongDone，只留记录，可回顾/重练/放回） */
+    var wrongView = 'cur';
+    function mapOf() {
+      if (kind !== 'wrong') return db.fav;
+      return wrongView === 'done' ? db.wrongDone : db.wrong;
+    }
+    function isDoneView() { return kind === 'wrong' && wrongView === 'done'; }
 
     function allQs() {
-      var keys = Object.keys(map);
+      var mp = mapOf();
+      var keys = Object.keys(mp);
       /* 收藏：最新在前，不受错题排序下拉影响 */
       if (kind !== 'wrong') {
-        return keys.sort(function (a, b) { return (map[b].at || 0) - (map[a].at || 0); })
+        return keys.sort(function (a, b) { return (mp[b].at || 0) - (mp[a].at || 0); })
           .map(function (k) { return QMAP[k]; }).filter(Boolean);
       }
       /* 错题：默认 at 升序＝最先错的先练；其余两种按累计次数 / 最近一次 */
       keys.sort(function (a, b) {
-        var A = map[a] || {}, B = map[b] || {};
+        var A = mp[a] || {}, B = mp[b] || {};
         if (sortMode === 'cnt') {
           var d = (B.cnt || 1) - (A.cnt || 1);
           if (d) return d;
@@ -2733,22 +2906,41 @@
         return;
       }
       if (kind === 'wrong') {
+        var mp = mapOf();
         var nSrc = Object.keys(db.wrong).filter(function (k) { return db.wrong[k] && db.wrong[k].src; }).length;
-        var nFix = Object.keys(db.wrongFixed || {}).length;
-        var sumAll = wrongSum() + fixedSum();
+        var nWait = Object.keys(db.wrong).length;
+        var nDone = Object.keys(db.wrongDone || {}).length;
         var scope = (paperFilter === 'all' ? '全部题库' : '「' + bankTitle(paperFilter) + '」');
-        desc.textContent = scope + '共 ' + visibleQs().length + ' 道，累计答错 ' + wrongSum(map) + ' 次' +
-          (nSrc ? '，其中 ' + nSrc + ' 道来自其他设备的备份' : '') +
-          '。答对后题会留在错题本并记一次订正（已订正 ' + nFix + ' 道，共 ' + sumAll + ' 次）；确认掌握了可手动移除。' +
-          '每次交卷的错题可在上方「练习回顾」按次查看。';
+        var listSum = wrongSum(mp);
+        if (isDoneView()) {
+          desc.textContent = scope + '已订正 ' + nDone + ' 道，这些题累计错过 ' + listSum +
+            ' 次。答对即从待订正移到这里归档，记录一直留着；再答错会自动回到待订正、次数接着累加。' +
+            '可以「查看」再验一遍，或「放回待订正」。';
+        } else {
+          desc.textContent = scope + '待订正 ' + nWait + ' 道（当前筛选 ' + visibleQs().length + ' 道），累计答错 ' + listSum + ' 次' +
+            (nSrc ? '，其中 ' + nSrc + ' 道来自其他设备的备份' : '') +
+            '。答对就自动移出待订正、记进「已订正」（' + nDone + ' 道）——错题记录不会丢，随时能回顾；' +
+            '确认不再练可手动移除。每次交卷的错题可在「练习回顾」按次查看。';
+        }
       } else {
         desc.textContent = '共 ' + allQs().length + ' 道。点上方「开始练习」进入收藏答题区，按练习模式作答（答对答错即时反馈）。';
       }
       var qs = visibleQs();
       if (!qs.length) {
-        body.appendChild(el('div', 'empty', kind === 'wrong'
-          ? (filter === 'all' ? '还没有错题，去刷一套卷子吧 📚' : '该题型下没有错题')
-          : (filter === 'all' ? '还没有收藏，点题目右上角 ☆ 收藏' : '该题型下没有收藏')));
+        var emptyTxt;
+        if (kind !== 'wrong') {
+          emptyTxt = filter === 'all' ? '还没有收藏，点题目右上角 ☆ 收藏' : '该题型下没有收藏';
+        } else if (isDoneView()) {
+          emptyTxt = paperFilter !== 'all' || filter !== 'all'
+            ? '该筛选下还没有已订正的题'
+            : '还没有已订正的题——错题答对后会自动归档到这里，错几次、什么时候订正的都留着';
+        } else {
+          var anyDone = Object.keys(db.wrongDone || {}).length;
+          emptyTxt = filter !== 'all' ? '该题型下没有待订正的错题'
+            : (anyDone ? '待订正里没有题了，干净 🎉 已订正的记录在「已订正」里'
+              : '还没有错题，去刷一套卷子吧 📚');
+        }
+        body.appendChild(el('div', 'empty', emptyTxt));
       }
       qs.forEach(function (q) {
         var row = cloneTpl('tpl-row');
@@ -2761,24 +2953,31 @@
         sub.textContent = c ? ('参考答案：' + c.split('').join(' ')) : '答案未收录';
         /* 累计答错次数：错得越多标得越重，一眼看出哪些是硬骨头 */
         if (kind === 'wrong') {
-          var cnt = wrongCnt(q);
-          var cw = map[q.key] || {};
+          var rec = mapOf()[q.key] || {};
+          var cnt = rec.cnt || 1;
           var cb = el('span', 'cnt-badge' + (cnt >= 3 ? ' hot' : ''), '错 ' + cnt + ' 次');
           cb.title = '本题累计答错 ' + cnt + ' 次' +
-            (cw.last ? '，最近一次 ' + fmtDate(cw.last) : '') +
-            (cw.at ? '，第一次 ' + fmtDate(cw.at) : '');
+            (rec.last ? '，最近一次 ' + fmtDate(rec.last) : '') +
+            (rec.at ? '，第一次 ' + fmtDate(rec.at) : '');
           sub.appendChild(cb);
-          /* v3.32.0 已订正标记：答对过仍然留在错题本，这里直接显示订正次数 */
-          var fx = (db.wrongFixed || {})[q.key];
-          if (fx && fx.c) {
-            var fb = el('span', 'fix-badge', '已订正 ' + fx.c + ' 次');
-            fb.title = '答对过 ' + fx.c + ' 次；题仍保留在错题本（确认掌握可手动移除）';
-            sub.appendChild(fb);
+          if (isDoneView()) {
+            /* 已订正档案：订正几次 + 订正时间，记录本身就是「曾经错过」的凭据 */
+            var fb2 = el('span', 'fix-badge', '已订正 ' + (rec.fixN || 1) + ' 次');
+            fb2.title = '订正于 ' + fmtDate(rec.fixAt || rec.last) + '；记录保留，再答错会自动回到待订正';
+            sub.appendChild(fb2);
+            sub.appendChild(el('span', 'origin-info',
+              '订正于 ' + fmtDate(rec.fixAt || rec.last)));
+          } else if (rec.fixN) {
+            /* 从已订正被打回来又答错的题：把「曾经订正过几次」一并标出来 */
+            var fb3 = el('span', 'fix-badge', '曾订正 ' + rec.fixN + ' 次');
+            fb3.title = '这题之前订正过 ' + rec.fixN + ' 次，后来又答错了，所以回到待订正';
+            sub.appendChild(fb3);
           }
         }
         /* 来自备份的错题显示来源标记 */
-        if (kind === 'wrong' && map[q.key] && map[q.key].src) {
-          sub.appendChild(el('span', 'src-badge', '来自「' + map[q.key].src + '」的备份'));
+        var srcRec = (kind === 'wrong') ? ((db.wrong[q.key] || db.wrongDone[q.key] || {})) : {};
+        if (kind === 'wrong' && srcRec.src) {
+          sub.appendChild(el('span', 'src-badge', '来自「' + srcRec.src + '」的备份'));
         }
         /* 该题最近一次做错来自哪次练习 */
         if (kind === 'wrong' && !reviewMode) {
@@ -2798,8 +2997,39 @@
         $('[data-act="row-go"]', row).addEventListener('click', function () {
           beginSet([q], gidFull(q) + ' 单题重练', 'practice');
         });
-        $('[data-act="row-del"]', row).addEventListener('click', function () {
-          delete map[q.key];
+        var rowDel = $('[data-act="row-del"]', row);
+        if (isDoneView()) {
+          /* 已订正视图：行上多一个「放回待订正」，方便手动把题打回重练队列 */
+          rowDel.textContent = '删除记录';
+          var backBtn = el('button', 'btn btn-sm btn-ghost', '放回待订正');
+          backBtn.setAttribute('data-act', 'row-back');
+          backBtn.title = '把这道题从档案移回待订正列表（记录仍保留错题次数）';
+          backBtn.addEventListener('click', function () {
+            var d0 = db.wrongDone[q.key];
+            if (!d0) return;
+            db.wrong[q.key] = {
+              pid: d0.pid || q.pid, n: d0.n || q.n,
+              at: d0.at || Date.now(), last: d0.last || Date.now(),
+              cnt: d0.cnt || 1, fixN: d0.fixN || 0, fixAt: d0.fixAt || 0
+            };
+            delete db.wrongDone[q.key];
+            delete db.wrongFixed[q.key];   /* 回到待订正：底账并入 cnt，不再单算一份 */
+            delete db.wrongGone[q.key];    /* 撤掉可能残留的墓碑，别让它挡住后续自愈 */
+            save(); paint(); paintNav();
+            toast('已放回待订正');
+          });
+          row.insertBefore(backBtn, rowDel);
+        }
+        rowDel.addEventListener('click', function () {
+          if (isDoneView()) {
+            delete db.wrongDone[q.key];
+            delete db.wrongFixed[q.key];
+            db.wrongGone[q.key] = Date.now();   /* 墓碑：旧数据自愈时也不会把它补回来 */
+            save(); paint(); paintNav();
+            toast('已删除该题的订正记录');
+            return;
+          }
+          delete mapOf()[q.key];
           if (kind === 'wrong') db.wrongGone[q.key] = Date.now();   /* 墓碑：自愈补录不再补回 */
           save(); paint();
           paintNav();   /* v3.16.0 这份列表也能移出错题本，顶栏计数同步 */
@@ -2843,26 +3073,25 @@
 
     if (kind === 'wrong') {
       var tabRow = el('div', 'filter-row');
-      var tCur = el('button', 'fbtn on', '当前错题');
+      var tCur = el('button', 'fbtn on', '待订正');
+      var tDone = el('button', 'fbtn', '已订正');
       var tRev = el('button', 'fbtn', '练习回顾');
-      tCur.addEventListener('click', function () {
-        reviewMode = false;
-        tCur.classList.add('on'); tRev.classList.remove('on');
-        filterRow.style.display = '';
-        srcSel.style.display = '';
-        if (bankSel) bankSel.style.display = '';
-        fillSrc();
+      function setTabs(which) {
+        reviewMode = (which === 'rev');
+        wrongView = (which === 'done') ? 'done' : 'cur';
+        [tCur, tDone, tRev].forEach(function (b) { b.classList.remove('on'); });
+        (which === 'cur' ? tCur : which === 'done' ? tDone : tRev).classList.add('on');
+        filterRow.style.display = reviewMode ? 'none' : '';
+        srcSel.style.display = reviewMode ? 'none' : '';
+        if (bankSel) bankSel.style.display = reviewMode ? 'none' : '';
+        if (!reviewMode) fillSrc();
+        refreshStartLabel();   /* 「开始重练」/「再练一遍」跟着视图换 */
         paint();
-      });
-      tRev.addEventListener('click', function () {
-        reviewMode = true;
-        tRev.classList.add('on'); tCur.classList.remove('on');
-        filterRow.style.display = 'none';
-        srcSel.style.display = 'none';
-        if (bankSel) bankSel.style.display = 'none';
-        paint();
-      });
-      tabRow.appendChild(tCur); tabRow.appendChild(tRev);
+      }
+      tCur.addEventListener('click', function () { setTabs('cur'); });
+      tDone.addEventListener('click', function () { setTabs('done'); });
+      tRev.addEventListener('click', function () { setTabs('rev'); });
+      tabRow.appendChild(tCur); tabRow.appendChild(tDone); tabRow.appendChild(tRev);
       $('.panel', node).insertBefore(tabRow, filterRow);
 
       /* 按练习场次筛选当前错题 */
@@ -2876,14 +3105,14 @@
         opt0.textContent = '全部练习';
         srcSel.appendChild(opt0);
         var byAt = {};
-        Object.keys(db.wrong).forEach(function (k) {
+        Object.keys(mapOf()).forEach(function (k) {
           var o = originOf(k);
           if (o) {
             if (!byAt[o.at]) byAt[o.at] = { h: o, n: 0 };
             byAt[o.at].n++;
           }
         });
-        var none = Object.keys(db.wrong).filter(function (k) { return !originOf(k); }).length;
+        var none = Object.keys(mapOf()).filter(function (k) { return !originOf(k); }).length;
         Object.keys(byAt).sort(function (a, b) { return b - a; }).forEach(function (at) {
           var x = byAt[at];
           var op = document.createElement('option');
@@ -2915,10 +3144,10 @@
         bankSel.innerHTML = '';
         var all = document.createElement('option');
         all.value = 'all';
-        all.textContent = '全部题库（' + Object.keys(db.wrong).length + ' 题）';
+        all.textContent = '全部题库（' + Object.keys(mapOf()).length + ' 题）';
         bankSel.appendChild(all);
         PAPERS.forEach(function (p) {
-          var n = Object.keys(db.wrong).filter(function (k) {
+          var n = Object.keys(mapOf()).filter(function (k) {
             var q = QMAP[k];
             return q && q.pid === p.id;
           }).length;
@@ -2979,15 +3208,18 @@
     function paintTypes() {
       if (!typeBlock) return;
       typeBlock.style.display = reviewMode ? 'none' : '';
+      if (wtHead && wtHead.firstChild) wtHead.firstChild.nodeValue = isDoneView() ? '按题型再练一遍' : '按题型重练';
       if (wtSort) wtSort.textContent = '每组' + SORT_LABEL[sortMode];
+      var mm = mapOf();
       typeCards.forEach(function (c) {
         var list = groupQs(c.t);
         var n = list.length;
         var sum = 0;
-        list.forEach(function (q) { sum += wrongCnt(q); });
+        list.forEach(function (q) { var r2 = mm[q.key] || {}; sum += (r2.cnt || 1); });
         c.count.textContent = n + ' 题';
         c.btn.disabled = !n;
-        c.meta.textContent = !n ? '暂无错题'
+        var emptyHint = isDoneView() ? '暂无可再练的题' : '暂无错题';
+        c.meta.textContent = !n ? emptyHint
           : ('累计错 ' + sum + ' 次 · ' +
             (c.t === 'all' ? '单选 → 多选 → 判断' : SORT_LABEL[sortMode]));
       });
@@ -2995,12 +3227,21 @@
     if (typeBlock) $('.panel', node).insertBefore(typeBlock, filterRow);
 
     var bStart = $('[data-act="list-practice"]', node);
-    bStart.textContent = kind === 'wrong' ? '开始重练' : '⭐ 开始练习（收藏答题区）';
+    function listTag() {
+      if (kind !== 'wrong') return '我的收藏';
+      return isDoneView() ? '错题本 · 已订正' : '错题本 · 待订正';
+    }
+    function refreshStartLabel() {
+      bStart.textContent = kind === 'wrong'
+        ? (isDoneView() ? '再练一遍' : '开始重练')
+        : '⭐ 开始练习（收藏答题区）';
+    }
+    refreshStartLabel();
     bStart.addEventListener('click', function () {
       var qs = visibleQs();
       if (!qs.length) { toast('列表是空的'); return; }
       /* 收藏题目进入专属答题区：练习模式、按当前筛选列表作答 */
-      beginSet(qs, kind === 'wrong' ? title + ' · 重练' : title + ' · 练习', 'practice');
+      beginSet(qs, kind === 'wrong' ? listTag() + ' · 重练（' + qs.length + ' 题）' : '我的收藏 · 练习', 'practice');
     });
     /* 打印 / 导出 Word（按当前筛选的列表） */
     var bPrint = el('button', 'btn', '🖨 打印');
@@ -3009,7 +3250,7 @@
       if (!qs.length) { toast('列表是空的'); return; }
       var w = window.open('', '_blank');
       if (!w) { toast('浏览器拦截了弹窗，请允许弹窗后重试'); return; }
-      w.document.write(buildListHtml(kind, qs));
+      w.document.write(buildListHtml(kind, qs, kind === 'wrong' ? listTag() : null));
       w.document.close();
       w.focus();
       setTimeout(function () { w.print(); }, 300);
@@ -3018,20 +3259,29 @@
     bWord.addEventListener('click', function () {
       var qs = visibleQs();
       if (!qs.length) { toast('列表是空的'); return; }
-      downloadBlob('\ufeff' + buildListHtml(kind, qs), 'application/msword', title + '_' + qs.length + '题.doc');
+      downloadBlob('\ufeff' + buildListHtml(kind, qs, kind === 'wrong' ? listTag() : null),
+        'application/msword', (kind === 'wrong' ? listTag() : title).replace(/ /g, '') + '_' + qs.length + '题.doc');
       toast('已导出 ' + qs.length + ' 题（.doc 可用 Word/WPS 打开）');
     });
     $('#listOps', node).appendChild(bPrint);
     $('#listOps', node).appendChild(bWord);
     $('[data-act="list-clear"]', node).addEventListener('click', function () {
       if (!allQs().length) return;
-      showModal('清空' + title + '？', '该操作不可撤销。', '清空', function () {
-        allQs().forEach(function (q) {
-          delete map[q.key];
-          if (kind === 'wrong') db.wrongGone[q.key] = Date.now();   /* 墓碑：别被自愈补录回来 */
+      var what = kind === 'wrong' ? (isDoneView() ? '已订正记录' : '待订正错题') : title;
+      showModal('清空' + what + '？',
+        isDoneView() ? '这些题会从「已订正」档案里彻底删掉（错题次数与订正记录一起消失），该操作不可撤销。'
+          : '待订正列表会清空；已经订正归档的记录仍在「已订正」里，不受影响。该操作不可撤销。',
+        '清空', function () {
+          var mp = mapOf();
+          allQs().forEach(function (q) {
+            delete mp[q.key];
+            if (kind === 'wrong') {
+              db.wrongGone[q.key] = Date.now();   /* 墓碑：别被自愈补录回来 */
+              if (isDoneView()) delete db.wrongFixed[q.key];
+            }
+          });
+          save(); paint(); paintNav();
         });
-        save(); paint();
-      });
     });
     paint();
     return node;
@@ -3690,6 +3940,7 @@
               var added = 0;
               var bw = d.wrong || {};
               Object.keys(bw).forEach(function (k) {
+                if (db.wrongDone[k]) return;   /* v3.33.0 本机已订正归档：不因为备份里还是错的就拽回待订正 */
                 if (!db.wrong[k]) {
                   var e = bw[k] || {};
                   /* cnt/last 一起带过来：合并后的错题次数是两台设备加起来看，不重置成 1 */
@@ -3720,6 +3971,22 @@
                 var bk = d.wrongFixed[k], mk = mergedFixed[k];
                 if (bk && (!mk || (bk.c || 0) > (mk.c || 0))) mergedFixed[k] = bk;
               });
+              /* v3.33.0 已订正档案：备份里有、本机待订正列表里没有的，按题合并；
+                 同题两边都有取较大次数（保「错过几次」这笔账不被小值覆盖） */
+              var mergedDone = db.wrongDone || {};
+              Object.keys(d.wrongDone || {}).forEach(function (k) {
+                if (db.wrong[k]) return;                 /* 本机正在待订正：以本机为准 */
+                var be = d.wrongDone[k] || {}, me = mergedDone[k];
+                if (!me) { mergedDone[k] = be; return; }
+                mergedDone[k] = {
+                  pid: me.pid || be.pid, n: me.n || be.n,
+                  at: Math.min(me.at || 0, be.at || 0) || be.at || me.at,
+                  last: Math.max(me.last || 0, be.last || 0),
+                  cnt: Math.max(me.cnt || 1, be.cnt || 1),
+                  fixAt: Math.max(me.fixAt || 0, be.fixAt || 0),
+                  fixN: (me.fixN || 0) + (be.fixN || 0)
+                };
+              });
               /* 抽查池：备份里有、本机没有的加进来（v3.24.0） */
               var mergedSpot = db.spot || {};
               Object.keys(d.spot || {}).forEach(function (k) {
@@ -3728,6 +3995,7 @@
               db = {
                 papers: d.papers || {}, wrong: db.wrong, fav: d.fav || {},
                 wrongFixed: mergedFixed,
+                wrongDone: mergedDone,
                 wrongGone: db.wrongGone || {},
                 notes: mergedNotes,
                 spot: mergedSpot,
@@ -3735,6 +4003,8 @@
               };
               if (d.temp) db.temp = d.temp;
               memOnly = false;
+              migrateWrongDone();   /* 旧备份可能带着「答对但仍在待订正」的题：按新规则归档 */
+              healWrong();
               save();
               applyTheme();       /* 备份里若带 theme 已被本机值覆盖，这里重新落到 DOM */
               paintThemeBtn();
@@ -3762,7 +4032,7 @@
     });
     $('[data-act="key-reset-all"]', node).addEventListener('click', function () {
       showModal('重置全部进度？', '将清空题库的作答记录、错题本、收藏、笔记与历史成绩（答案修改也会清除）。', '全部清空', function () {
-        db.papers = {}; db.wrong = {}; db.wrongFixed = {}; db.wrongGone = {}; db.fav = {}; db.notes = {}; db.history = []; db.overrides = {}; db.spot = {};
+        db.papers = {}; db.wrong = {}; db.wrongFixed = {}; db.wrongGone = {}; db.wrongDone = {}; db.fav = {}; db.notes = {}; db.history = []; db.overrides = {}; db.spot = {};
         save(); lastResult = null; refresh(); toast('已重置');
       });
     });

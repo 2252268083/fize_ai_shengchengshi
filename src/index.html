@@ -78,7 +78,7 @@
         <button type="button" data-mode="practice">练习</button>
       </div>
     </div>
-    <p class="paper-tip">先选题型模块。进入答题后，点顶部「顺序 / 随机」就能随时切换——比如进「多选题」模块再点随机，只打乱多选题。</p>
+    <p class="paper-tip">先选题型模块。进入答题后，顶部「顺序 / 随机」切题序、「选项顺序 / 选项随机」切选项顺序——比如进「多选题」模块再点随机，只打乱多选题。选项随机打开后会记成默认，换模块、下次开新练习都照办；判断题选项有语序，不打乱。</p>
     <div class="mod-grid" id="modList"></div>
   </section>
 </template>
@@ -106,6 +106,7 @@
       <div class="title" id="qTitle"></div>
       <span class="tag gray" id="qModeTag"></span>
       <button class="btn btn-sm order-btn" data-act="order-toggle" id="btnOrder" title="切换出题顺序">顺序</button>
+      <button class="btn btn-sm order-btn" data-act="opt-order-toggle" id="btnOpt" title="切换选项顺序">选项顺序</button>
       <span class="qtop-spacer"></span>
       <div class="qtop-actions">
         <button class="btn btn-sm drawer-btn" data-act="toggle-card">进度</button>
