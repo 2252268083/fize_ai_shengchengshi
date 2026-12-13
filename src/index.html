@@ -4,14 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#3b5bdb">
-<title>人工智能训练师 · 理论题库练习</title>
-<meta name="description" content="2026 年广东省人工智能与机器人技能大赛（人工智能训练师赛项）官方初赛理论题库练习，共 1445 题，含答案、知识点与解析、随机出题、错题本与学习记录。">
+<title>人工智能系统集成 · 理论题库练习</title>
+<meta name="description" content="人工智能系统集成方向理论题库练习：理论复习 1000 题 + 最后比赛题库 200 题，含答案、随机出题、模拟考试、错题本与学习记录。">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%233b5bdb'/%3E%3Ctext x='32' y='44' font-size='30' font-family='Arial,Helvetica,sans-serif' font-weight='bold' fill='white' text-anchor='middle'%3EAI%3C/text%3E%3C/svg%3E">
 <!-- v3.13.0 夜间模式：必须在 app.css 之前跑，否则深色用户开机会闪一下白屏 -->
 <style>html[data-theme="dark"]{background:#000}</style>
 <script>
 (function(){try{
-  var d=JSON.parse(localStorage.getItem('aitp.v2')||'null');
+  var d=JSON.parse(localStorage.getItem('aitp.v3')||'null');
   if(d&&d.settings&&d.settings.theme==='dark'){
     document.documentElement.setAttribute('data-theme','dark');
     var m=document.querySelector('meta[name="theme-color"]');
@@ -27,8 +27,8 @@
   <div class="topbar-inner">
     <div class="brand">
       <div class="logo">AI</div>
-      <div>人工智能训练师 · 理论自测
-        <small>2026 广东省人工智能与机器人技能大赛</small>
+      <div>人工智能系统集成 · 理论自测
+        <small>人工智能系统集成方向 · 理论题库</small>
       </div>
     </div>
     <div class="spacer"></div>
@@ -54,7 +54,7 @@
     <div class="h2-hero">
       <div class="h2-hero-main">
         <h1>理论题库 · 训练与考试</h1>
-        <p>2026年广东省人工智能与机器人技能大赛（人工智能训练师赛项）初赛理论题库</p>
+        <p>人工智能系统集成方向 · 官方题库 1000 题 + 最后比赛题库 200 题</p>
       </div>
       <div class="h2-nums" id="h2Nums"></div>
     </div>
@@ -120,7 +120,7 @@
         <button class="btn btn-sm jt" data-act="jump-type" data-type="judge">判断题</button>
       </div>
       <div class="jump-input">
-        <input id="jumpNo" type="text" inputmode="numeric" placeholder="题号 #850" spellcheck="false">
+        <input id="jumpNo" type="text" inputmode="numeric" placeholder="题号 #120" spellcheck="false">
         <button class="btn btn-sm" data-act="jump-no">跳转</button>
       </div>
       <div class="jump-search" id="jumpSearch">
@@ -133,7 +133,7 @@
       <div class="q-card">
         <div class="q-head">
           <span class="num" id="qNo"></span>
-          <span class="tag gid" id="qGid" title="题号（官方题库 #1-1445；预测题库带 S 前缀，如 S#12）"></span>
+          <span class="tag gid" id="qGid" title="题号（官方题库 #1-1000；最后比赛题库 F#1-200）"></span>
           <span class="tag" id="qType"></span>
           <span id="qHint"></span>
           <button class="fav" data-act="fav" title="收藏本题">☆</button>
@@ -350,14 +350,7 @@
 
 <script src="data/questions.js"></script>
 <script src="data/answers.js"></script>
-<script src="data/s-bank.js"></script>
-<script src="data/a-bank.js"></script>
-<script src="data/w-bank.js"></script>
-<script src="data/v-bank.js"></script>
-<script src="data/u-bank.js"></script>
-<script src="data/x-bank.js"></script>
-<script src="data/y-bank.js"></script>
-<script src="data/z-bank.js"></script>
+<script src="data/f-bank.js"></script>
 <script src="assets/app.js"></script>
 </body>
 </html>

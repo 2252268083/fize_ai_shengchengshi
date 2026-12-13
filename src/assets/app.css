@@ -174,7 +174,7 @@ a{color:var(--brand);text-decoration:none}
 .q-head{display:flex;align-items:center;gap:8px;color:var(--ink-3);font-size:12.5px;margin-bottom:12px}
 .q-head .num{color:var(--brand);font-weight:800;font-size:13px}
 .tag.gid{background:var(--brand-soft);color:var(--brand);font-weight:700;cursor:default}
-/* 预测题库题号（S#12）：琥珀色，和官方题库的蓝色 #12 一眼分开 */
+/* 题号徽标：官方题库用蓝色 #12 */
 .tag.gid.gid-s{background:#fef3c7;color:#92400e}
 .q-head .fav{margin-left:auto;border:0;background:none;font-size:17px;line-height:1;color:#d7dce8;padding:2px}
 .q-head .fav.on{color:#f59e0b}
@@ -715,6 +715,13 @@ select{
   font-size:11px;line-height:1.65;white-space:nowrap;vertical-align:1px;
   background:#eef1f7;color:#475569;border:1px solid #e2e8f0}
 .cnt-badge.hot{background:#fee2e2;color:#b91c1c;border-color:#fecaca;font-weight:600}
+/* v3.32.0 已订正徽标：答对过但仍留在错题本，绿色区别于「错 n 次」 */
+.fix-badge{display:inline-block;margin-left:8px;padding:1px 7px;border-radius:999px;
+  font-size:11px;line-height:1.65;white-space:nowrap;vertical-align:1px;
+  background:#e8f6ee;color:#15803d;border:1px solid #cceadd}
+html[data-theme="dark"] .fix-badge{background:#12251a;color:#7dd3a0;border-color:#1d3f2b}
+/* 题库筛选下拉：与场次下拉同宽同风格 */
+.bank-select{display:block;width:100%;max-width:360px;margin:0 0 10px}
 /* 排序下拉：靠右贴在同一行，窄屏换行后仍靠右 */
 .filter-row .sort-select{margin-left:auto;padding:4px 9px;font-size:12px;border-radius:999px}
 @media (max-width:420px){

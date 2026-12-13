@@ -738,6 +738,13 @@ select{
   font-size:11px;line-height:1.65;white-space:nowrap;vertical-align:1px;
   background:#eef1f7;color:#475569;border:1px solid #e2e8f0}
 .cnt-badge.hot{background:#fee2e2;color:#b91c1c;border-color:#fecaca;font-weight:600}
+/* v3.32.0 已订正徽标：答对过但仍留在错题本，绿色区别于「错 n 次」 */
+.fix-badge{display:inline-block;margin-left:8px;padding:1px 7px;border-radius:999px;
+  font-size:11px;line-height:1.65;white-space:nowrap;vertical-align:1px;
+  background:#e8f6ee;color:#15803d;border:1px solid #cceadd}
+html[data-theme="dark"] .fix-badge{background:#12251a;color:#7dd3a0;border-color:#1d3f2b}
+/* 题库筛选下拉：与场次下拉同宽同风格 */
+.bank-select{display:block;width:100%;max-width:360px;margin:0 0 10px}
 /* 排序下拉：靠右贴在同一行，窄屏换行后仍靠右 */
 .filter-row .sort-select{margin-left:auto;padding:4px 9px;font-size:12px;border-radius:999px}
 @media (max-width:420px){
@@ -1356,6 +1363,7 @@ window.ANSWER_KEY = {"T":{"1":"B","2":"A","3":"B","4":"B","5":"A","6":"B","7":"B
     d.papers = d.papers || {};
     d.wrong = d.wrong || {};
     d.wrongFixed = d.wrongFixed || {};   /* 已订正的题留的累计次数底账（v3.15.0），不计入错题本 */
+    d.wrongGone = d.wrongGone || {};     /* v3.32.0 手动移除的墓碑：自愈补录时跳过，避免「移除了又被补回来」 */
     d.spot = d.spot || {};       /* v3.24.0 待抽查池：慢答/难题答对也进池，见 SPOT_CFG */
     d.fav = d.fav || {};
     d.notes = d.notes || {};     /* 逐题笔记：{'T#123': {t:'正文', at, up}}，随备份导出/导入 */
@@ -1383,6 +1391,28 @@ window.ANSWER_KEY = {"T":{"1":"B","2":"A","3":"B","4":"B","5":"A","6":"B","7":"B
       toast('浏览器存储空间不足，本次进度可能无法保存，请导出学习记录备份');
     }
   }
+  /* v3.32.0 错题自愈：主记录（db.wrong）丢了、但订正底账（db.wrongFixed）还在的题，
+     说明「这题确实错过、只是答对时被旧逻辑从错题本删掉了」。重新补回主记录，
+     cnt 取订正前的累计错次数，保证错题本不会因为后来答对而整条消失。
+     手动「移除」会写 db.wrongGone 墓碑，这里跳过，不会把用户主动清掉的题补回来。 */
+  function healWrong() {
+    var added = 0;
+    Object.keys(db.wrongFixed || {}).forEach(function (k) {
+      var f = db.wrongFixed[k] || {};
+      var q = QMAP[k];
+      if (!q || db.wrong[k] || db.wrongGone[k]) return;
+      db.wrong[k] = {
+        pid: f.pid || q.pid, n: f.n || q.n,
+        at: f.at || Date.now(), last: f.at || Date.now(),
+        cnt: Math.max(1, f.c || 1), heal: 1
+      };
+      added++;
+    });
+    if (added) save();
+    return added;
+  }
+  healWrong();
+
   function pstate(pid) {
     var s = db.papers[pid];
     if (!s) {
@@ -1903,6 +1933,14 @@ window.ANSWER_KEY = {"T":{"1":"B","2":"A","3":"B","4":"B","5":"A","6":"B","7":"B
      同一场会话同一题只记一次订正（插队重练 + 交卷扫描会重复命中同一题）。 */
   function correctMark(q) {
     var w = db.wrong[q.key];
+    /* v3.32.0 兜底：本场答错过（tally 有记录）但主记录不在（被手动移除或旧逻辑删掉），
+       先把「错过」补回错题本再记订正——不让记录凭空消失 */
+    if (!w && sess && sess.tally && sess.tally[q.key] && QMAP[q.key]) {
+      db.wrong[q.key] = { pid: q.pid, n: q.n, at: Date.now(), last: Date.now(), cnt: 1 };
+      delete db.wrongGone[q.key];
+      w = db.wrong[q.key];
+      paintNav();
+    }
     if (!w) return;                            /* 不在错题本：答对无事可做 */
     if (sess && sess.fixed && sess.fixed[q.key]) return;
     if (sess) { sess.fixed = sess.fixed || {}; sess.fixed[q.key] = 1; }
@@ -1911,6 +1949,7 @@ window.ANSWER_KEY = {"T":{"1":"B","2":"A","3":"B","4":"B","5":"A","6":"B","7":"B
       c: (f ? f.c || 0 : 0) + (w.cnt || 1),
       at: Date.now(), pid: q.pid, n: q.n
     };
+    w.lastFix = Date.now();                    /* 错题行显示「已订正 n 次」用 */
     save();
     /* 顶栏计数不变——题还在错题本里 */
   }
@@ -3224,11 +3263,21 @@ window.ANSWER_KEY = {"T":{"1":"B","2":"A","3":"B","4":"B","5":"A","6":"B","7":"B
       if (sess.mode === 'practice') {
         var c = correctOf(q);
         if (c && L === c) {
+          var hadWrong = !!db.wrong[q.key];   /* v3.32.0：答对时也要让用户看见「记录还在」 */
           correctMark(q);   /* v3.21.1 答对不移出，只记订正底账 */
           spotOnCorrect(q, sess.mode);   /* v3.24.0 慢答/难题答对也进抽查池 */
+          if (hadWrong) {
+            var cw = db.wrong[q.key];
+            toast('✓ 答对了——错题本仍保留本题（累计错 ' + ((cw && cw.cnt) || 1) + ' 次，已记订正）');
+          }
           if (autoNext()) return; // 答对自动下一题
         } else if (c) { addWrong(q); noteOnWrong(q); queueWrongRepeat(q); }
         maybeAutoSubmit();  // 最后一题答完自动引导交卷
+      } else if (sess.mode === 'exam') {
+        /* v3.32.0 考试模式也即时落账（静默，不提示对错）：中途退出/刷新不丢错题；
+           之后把答案改成对的也不删——「错过就留」 */
+        var ce = correctOf(q);
+        if (ce && L !== ce) addWrong(q);
       }
       paintOptions();
       paintCard();
@@ -3881,6 +3930,7 @@ window.ANSWER_KEY = {"T":{"1":"B","2":"A","3":"B","4":"B","5":"A","6":"B","7":"B
     var filter = 'all';
     var reviewMode = false;
     var srcFilter = 'all';
+    var paperFilter = 'all';   /* v3.32.0 按题库筛选：只看官方题库 / 最后比赛题库的错题 */
     var sortMode = 'time';   /* time=最早错在前（默认）；cnt=错得最多在前；recent=最近错在前 */
 
     function allQs() {
@@ -3920,6 +3970,10 @@ window.ANSWER_KEY = {"T":{"1":"B","2":"A","3":"B","4":"B","5":"A","6":"B","7":"B
     /* 场次筛选后的错题（保持 allQs 的 at 升序），列表和题型入口共用 */
     function srcQs() {
       var arr = allQs();
+      /* v3.32.0 题库筛选：两套题库的错题混在一本里，先按 pid 收窄 */
+      if (kind === 'wrong' && paperFilter !== 'all') {
+        arr = arr.filter(function (q) { return q.pid === paperFilter; });
+      }
       if (kind === 'wrong' && srcFilter !== 'all') {
         arr = arr.filter(function (q) {
           var o = originOf(q.key);
@@ -3977,6 +4031,7 @@ window.ANSWER_KEY = {"T":{"1":"B","2":"A","3":"B","4":"B","5":"A","6":"B","7":"B
     function paint() {
       body.innerHTML = '';
       paintTypes();   /* 题数跟随场次筛选变化；练习回顾 tab 里整体隐藏 */
+      if (kind === 'wrong' && bankSel) fillBank();   /* 移除/新增错题后，题库下拉的题数同步 */
       if (reviewMode) {
         desc.textContent = '按交卷顺序回顾每一次练习的错题（带快照的练习才可回顾）。';
         reviewRows();
@@ -3986,7 +4041,8 @@ window.ANSWER_KEY = {"T":{"1":"B","2":"A","3":"B","4":"B","5":"A","6":"B","7":"B
         var nSrc = Object.keys(db.wrong).filter(function (k) { return db.wrong[k] && db.wrong[k].src; }).length;
         var nFix = Object.keys(db.wrongFixed || {}).length;
         var sumAll = wrongSum() + fixedSum();
-        desc.textContent = '共 ' + allQs().length + ' 道，累计答错 ' + wrongSum(map) + ' 次' +
+        var scope = (paperFilter === 'all' ? '全部题库' : '「' + bankTitle(paperFilter) + '」');
+        desc.textContent = scope + '共 ' + visibleQs().length + ' 道，累计答错 ' + wrongSum(map) + ' 次' +
           (nSrc ? '，其中 ' + nSrc + ' 道来自其他设备的备份' : '') +
           '。答对后题会留在错题本并记一次订正（已订正 ' + nFix + ' 道，共 ' + sumAll + ' 次）；确认掌握了可手动移除。' +
           '每次交卷的错题可在上方「练习回顾」按次查看。';
@@ -4017,6 +4073,13 @@ window.ANSWER_KEY = {"T":{"1":"B","2":"A","3":"B","4":"B","5":"A","6":"B","7":"B
             (cw.last ? '，最近一次 ' + fmtDate(cw.last) : '') +
             (cw.at ? '，第一次 ' + fmtDate(cw.at) : '');
           sub.appendChild(cb);
+          /* v3.32.0 已订正标记：答对过仍然留在错题本，这里直接显示订正次数 */
+          var fx = (db.wrongFixed || {})[q.key];
+          if (fx && fx.c) {
+            var fb = el('span', 'fix-badge', '已订正 ' + fx.c + ' 次');
+            fb.title = '答对过 ' + fx.c + ' 次；题仍保留在错题本（确认掌握可手动移除）';
+            sub.appendChild(fb);
+          }
         }
         /* 来自备份的错题显示来源标记 */
         if (kind === 'wrong' && map[q.key] && map[q.key].src) {
@@ -4041,7 +4104,9 @@ window.ANSWER_KEY = {"T":{"1":"B","2":"A","3":"B","4":"B","5":"A","6":"B","7":"B
           beginSet([q], gidFull(q) + ' 单题重练', 'practice');
         });
         $('[data-act="row-del"]', row).addEventListener('click', function () {
-          delete map[q.key]; save(); paint();
+          delete map[q.key];
+          if (kind === 'wrong') db.wrongGone[q.key] = Date.now();   /* 墓碑：自愈补录不再补回 */
+          save(); paint();
           paintNav();   /* v3.16.0 这份列表也能移出错题本，顶栏计数同步 */
         });
         body.appendChild(row);
@@ -4090,6 +4155,7 @@ window.ANSWER_KEY = {"T":{"1":"B","2":"A","3":"B","4":"B","5":"A","6":"B","7":"B
         tCur.classList.add('on'); tRev.classList.remove('on');
         filterRow.style.display = '';
         srcSel.style.display = '';
+        if (bankSel) bankSel.style.display = '';
         fillSrc();
         paint();
       });
@@ -4098,6 +4164,7 @@ window.ANSWER_KEY = {"T":{"1":"B","2":"A","3":"B","4":"B","5":"A","6":"B","7":"B
         tRev.classList.add('on'); tCur.classList.remove('on');
         filterRow.style.display = 'none';
         srcSel.style.display = 'none';
+        if (bankSel) bankSel.style.display = 'none';
         paint();
       });
       tabRow.appendChild(tCur); tabRow.appendChild(tRev);
@@ -4141,6 +4208,36 @@ window.ANSWER_KEY = {"T":{"1":"B","2":"A","3":"B","4":"B","5":"A","6":"B","7":"B
       fillSrc();
       srcSel.addEventListener('change', function () { srcFilter = srcSel.value; paint(); });
       $('.panel', node).insertBefore(srcSel, filterRow);
+
+      /* v3.32.0 按题库筛选：错题本现在是两套题库共用（官方题库 T + 最后比赛题库 F），
+         做完整套要能只看其中一套；列表、题型卡、重练、打印、导出都跟随这个筛选 */
+      var bankSel = document.createElement('select');
+      bankSel.className = 'src-select bank-select';
+      bankSel.title = '只看某一套题库的错题（列表/题型卡/重练/打印/导出同步）';
+      /* 用 var 定义而不是 function 声明：paint() 在外面也要调用它，
+         块级函数声明在严格模式下只在 if 块内可见（会报 fillBank is not defined） */
+      var fillBank = function () {
+        bankSel.innerHTML = '';
+        var all = document.createElement('option');
+        all.value = 'all';
+        all.textContent = '全部题库（' + Object.keys(db.wrong).length + ' 题）';
+        bankSel.appendChild(all);
+        PAPERS.forEach(function (p) {
+          var n = Object.keys(db.wrong).filter(function (k) {
+            var q = QMAP[k];
+            return q && q.pid === p.id;
+          }).length;
+          var op = document.createElement('option');
+          op.value = p.id;
+          op.textContent = p.title + '（' + n + ' 题）';
+          bankSel.appendChild(op);
+        });
+        if (paperFilter !== 'all' && !BY_ID[paperFilter]) paperFilter = 'all';
+        bankSel.value = paperFilter;
+      };
+      fillBank();
+      bankSel.addEventListener('change', function () { paperFilter = bankSel.value; paint(); });
+      $('.panel', node).insertBefore(bankSel, filterRow);
     }
 
     /* ---------- 按题型重练：四张卡（单选/多选/判断/全部），与平时练习页同一套 .mod-card ---------- */
@@ -4234,7 +4331,10 @@ window.ANSWER_KEY = {"T":{"1":"B","2":"A","3":"B","4":"B","5":"A","6":"B","7":"B
     $('[data-act="list-clear"]', node).addEventListener('click', function () {
       if (!allQs().length) return;
       showModal('清空' + title + '？', '该操作不可撤销。', '清空', function () {
-        allQs().forEach(function (q) { delete map[q.key]; });
+        allQs().forEach(function (q) {
+          delete map[q.key];
+          if (kind === 'wrong') db.wrongGone[q.key] = Date.now();   /* 墓碑：别被自愈补录回来 */
+        });
         save(); paint();
       });
     });
@@ -4547,7 +4647,7 @@ window.ANSWER_KEY = {"T":{"1":"B","2":"A","3":"B","4":"B","5":"A","6":"B","7":"B
       });
       $('[data-act="row-del"]', row).textContent = '移除';
       $('[data-act="row-del"]', row).addEventListener('click', function () {
-        if (db.wrong[k]) { delete db.wrong[k]; save(); paintNav(); }   /* v3.16.0 顶栏计数同步 */
+        if (db.wrong[k]) { delete db.wrong[k]; db.wrongGone[k] = Date.now(); save(); paintNav(); }   /* v3.16.0 顶栏计数同步；v3.32.0 写墓碑 */
         toast('已移出错题本');
       });
       body.appendChild(row);
@@ -4903,6 +5003,7 @@ window.ANSWER_KEY = {"T":{"1":"B","2":"A","3":"B","4":"B","5":"A","6":"B","7":"B
                     cnt: e.cnt || 1, last: e.last || e.at || Date.now(),
                     src: srcName, srcAt: pack.exportedAt || 0
                   };
+                  delete db.wrongGone[k];   /* 备份里有这道错题：撤掉本地墓碑，允许它重新出现 */
                   added++;
                 }
               });
@@ -4932,6 +5033,7 @@ window.ANSWER_KEY = {"T":{"1":"B","2":"A","3":"B","4":"B","5":"A","6":"B","7":"B
               db = {
                 papers: d.papers || {}, wrong: db.wrong, fav: d.fav || {},
                 wrongFixed: mergedFixed,
+                wrongGone: db.wrongGone || {},
                 notes: mergedNotes,
                 spot: mergedSpot,
                 overrides: d.overrides || {}, history: d.history || [], settings: st
@@ -4965,7 +5067,7 @@ window.ANSWER_KEY = {"T":{"1":"B","2":"A","3":"B","4":"B","5":"A","6":"B","7":"B
     });
     $('[data-act="key-reset-all"]', node).addEventListener('click', function () {
       showModal('重置全部进度？', '将清空题库的作答记录、错题本、收藏、笔记与历史成绩（答案修改也会清除）。', '全部清空', function () {
-        db.papers = {}; db.wrong = {}; db.wrongFixed = {}; db.fav = {}; db.notes = {}; db.history = []; db.overrides = {}; db.spot = {};
+        db.papers = {}; db.wrong = {}; db.wrongFixed = {}; db.wrongGone = {}; db.fav = {}; db.notes = {}; db.history = []; db.overrides = {}; db.spot = {};
         save(); lastResult = null; refresh(); toast('已重置');
       });
     });

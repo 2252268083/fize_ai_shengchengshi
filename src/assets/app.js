@@ -1,4 +1,4 @@
-/* 人工智能训练师 · 理论自测练习 —— 纯前端，无需联网 */
+/* 人工智能系统集成 · 理论自测练习 —— 纯前端，无需联网 */
 (function () {
   'use strict';
 
@@ -6,9 +6,9 @@
   var KEY = window.ANSWER_KEY || {};
   var META = window.ANSWER_META || {};
   var EXAM_SECONDS = 90 * 60;
-  /* v3 起为单题库模式（pid=T，1445 题），与旧 A/B/C 进度的 key 不兼容，
-     存储升为 aitp.v2 独立起存；旧进度仍保留在 localStorage 的 aitp.v1 中，不自动删除 */
-  var LS = 'aitp.v2';
+  /* 单题库模式（pid=T）。v3.30.0 换成新赛项 1000 题题库，旧 T#1..T#1445 的错题/笔记
+     会错位套到新题上，故存储升为 aitp.v3 独立起存；旧数据仍留在 aitp.v2，不自动删除 */
+  var LS = 'aitp.v3';
 
   var ALL = [];
   var BY_ID = {};
@@ -58,6 +58,7 @@
     d.papers = d.papers || {};
     d.wrong = d.wrong || {};
     d.wrongFixed = d.wrongFixed || {};   /* 已订正的题留的累计次数底账（v3.15.0），不计入错题本 */
+    d.wrongGone = d.wrongGone || {};     /* v3.32.0 手动移除的墓碑：自愈补录时跳过，避免「移除了又被补回来」 */
     d.spot = d.spot || {};       /* v3.24.0 待抽查池：慢答/难题答对也进池，见 SPOT_CFG */
     d.fav = d.fav || {};
     d.notes = d.notes || {};     /* 逐题笔记：{'T#123': {t:'正文', at, up}}，随备份导出/导入 */
@@ -85,6 +86,28 @@
       toast('浏览器存储空间不足，本次进度可能无法保存，请导出学习记录备份');
     }
   }
+  /* v3.32.0 错题自愈：主记录（db.wrong）丢了、但订正底账（db.wrongFixed）还在的题，
+     说明「这题确实错过、只是答对时被旧逻辑从错题本删掉了」。重新补回主记录，
+     cnt 取订正前的累计错次数，保证错题本不会因为后来答对而整条消失。
+     手动「移除」会写 db.wrongGone 墓碑，这里跳过，不会把用户主动清掉的题补回来。 */
+  function healWrong() {
+    var added = 0;
+    Object.keys(db.wrongFixed || {}).forEach(function (k) {
+      var f = db.wrongFixed[k] || {};
+      var q = QMAP[k];
+      if (!q || db.wrong[k] || db.wrongGone[k]) return;
+      db.wrong[k] = {
+        pid: f.pid || q.pid, n: f.n || q.n,
+        at: f.at || Date.now(), last: f.at || Date.now(),
+        cnt: Math.max(1, f.c || 1), heal: 1
+      };
+      added++;
+    });
+    if (added) save();
+    return added;
+  }
+  healWrong();
+
   function pstate(pid) {
     var s = db.papers[pid];
     if (!s) {
@@ -267,7 +290,7 @@
      confirmSubmit 在外层拿不到，只能走这个模块级引用；离开答题页时置空防悬挂） */
   var quizJump = null;
   var lastResult = null;
-  var revOnlyWrong = true;   /* v3.5：默认只回顾错题，正确题按需展开（1445 题全量渲染会卡） */
+  var revOnlyWrong = true;   /* 默认只回顾错题，正确题按需展开（整卷全量渲染会卡） */
   var revShown = 60;
   var REV_PAGE = 60;
   var tickTimer = null;
@@ -528,7 +551,7 @@
   /* ---------------- scoring ---------------- */
   /* 官方卷面配分（比赛通知 组卷安排表）：单选 1 分 / 多选 2 分 / 判断 0.5 分。
      只有模拟考（sess.weighted）按配分折算，其余模式仍是"每题 1 分"，
-     这样官方卷 1445 题的整套/模块分数口径与历史记录完全不变。 */
+     这样官方卷整套/模块分数口径与历史记录保持同一口径。 */
   var TYPE_SCORE = { single: 1, multi: 2, judge: 0.5 };
   function round1(x) { return Math.round(x * 10) / 10; }
 
@@ -605,6 +628,14 @@
      同一场会话同一题只记一次订正（插队重练 + 交卷扫描会重复命中同一题）。 */
   function correctMark(q) {
     var w = db.wrong[q.key];
+    /* v3.32.0 兜底：本场答错过（tally 有记录）但主记录不在（被手动移除或旧逻辑删掉），
+       先把「错过」补回错题本再记订正——不让记录凭空消失 */
+    if (!w && sess && sess.tally && sess.tally[q.key] && QMAP[q.key]) {
+      db.wrong[q.key] = { pid: q.pid, n: q.n, at: Date.now(), last: Date.now(), cnt: 1 };
+      delete db.wrongGone[q.key];
+      w = db.wrong[q.key];
+      paintNav();
+    }
     if (!w) return;                            /* 不在错题本：答对无事可做 */
     if (sess && sess.fixed && sess.fixed[q.key]) return;
     if (sess) { sess.fixed = sess.fixed || {}; sess.fixed[q.key] = 1; }
@@ -613,6 +644,7 @@
       c: (f ? f.c || 0 : 0) + (w.cnt || 1),
       at: Date.now(), pid: q.pid, n: q.n
     };
+    w.lastFix = Date.now();                    /* 错题行显示「已订正 n 次」用 */
     save();
     /* 顶栏计数不变——题还在错题本里 */
   }
@@ -850,7 +882,7 @@
     });
     var done = s ? Object.keys(s.answers).length : 0;
     /* 本卷最高分：按百分制取历史最高。旧代码写死 total===100，
-       而整套卷是 1445 题，条件永不成立 —— 徽标从 v3 起就没显示过，这里一并修掉 */
+       而整套卷题量很大，条件永不成立 —— 徽标一直没显示过，这里一并修掉 */
     var best = null, bestPct = -1;
     db.history.forEach(function (h) {
       if (h.pid !== p.id || (h.mod && h.mod !== 'all')) return;
@@ -966,22 +998,26 @@
         } });
   }
 
-  /* 模拟考试：按官方卷面 110 题（60 单选 / 10 多选 / 40 判断），限时 90 分钟，按 1/2/0.5 配分 */
-  function newMockExam() {
-    var qs = pickMock();   /* 不裁字段：模拟考回顾也要能看到知识点、解析与依据 */
-    beginSet(qs, '模拟考试（官方卷面 110 题）', 'exam', false, true, 'mock',
+  /* 模拟考试：按初赛卷面 110 题（60 单选 / 10 多选 / 40 判断），限时 90 分钟，按 1/2/0.5 配分。
+     不传 pid 时默认抽「最后比赛题库」，没有该卷再退回第一套。 */
+  function mockPaper(pid) { return BY_ID[pid] || BY_ID.F || PAPERS[0]; }
+  function newMockExam(pid) {
+    var main = mockPaper(pid);
+    var qs = pickMock(main.id);   /* 不裁字段：模拟考回顾也要能看到知识点、解析与依据 */
+    beginSet(qs, '模拟考试（' + bankTitle(main.id) + ' · 110 题）', 'exam', false, true, 'mock',
       { limitSec: 90 * 60, weighted: true });
-    toast('已按初赛卷面抽题：60 单选 + 10 多选 + 40 判断，限时 90 分钟');
+    toast('已从「' + bankTitle(main.id) + '」抽题：60 单选 + 10 多选 + 40 判断，限时 90 分钟');
   }
-  function startMockExam() {
+  function startMockExam(pid) {
+    var main = mockPaper(pid);
     var t = db.temp;
     if (t && t.key === 'mock' && t.order && t.order.length && Object.keys(t.answers || {}).length) {
       showModal('模拟考试进行中', '上次模拟还有未交卷的作答（已答 ' + Object.keys(t.answers).length + ' 题）。可「继续做」接着考（计时按剩余时间），或「重新抽题」开始新的一次模拟。',
         '继续做', function () { resumeTemp(); }, '取消', null,
-        { text: '重新抽题', onClick: newMockExam });
+        { text: '重新抽题', onClick: function () { newMockExam(main.id); } });
       return;
     }
-    newMockExam();
+    newMockExam(main.id);
   }
 
   /* 自定义题库训练：题号/范围用「、」分隔，可指定从哪一套题库取题 */
@@ -1060,17 +1096,10 @@
 
     var left = el('div', 'mc-left');
     left.appendChild(el('h3', null, p.id === 'T' ? '官方题库' : p.title));
-    /* v3.23.0 副标题按卷给：之前除 T 卷外一律写「预测题」，A/W/V/U/X/Y/Z 全被错标 */
+    /* 每套卷的副标题分开写，避免新增卷落到兜底文案上 */
     var META = {
       T: '官方题库 · 含知识点与解析',
-      S: '预测题库 · 每题标注依据',
-      A: '进阶卷 · 考纲内拔高',
-      W: '错题强化 · 按你错过的题重排',
-      V: '薄弱点模拟 · 反复错专练',
-      U: '冲刺薄弱 · 高阶错题 + 多选专项',
-      X: '错题补漏 · 清单里 Z 卷没覆盖的错题',
-      Y: '多选专攻 · 全卷只有多选',
-      Z: '真实练习记录 · 按危险度排序'
+      F: '最终赛题 · 纯答案核对'
     };
     left.appendChild(el('p', 'mc-meta', st.total + ' 题 · ' + (META[p.id] || '自编题库 · 每题带解析')));
     var chips = el('div', 'mc-types');
@@ -1110,9 +1139,9 @@
     bPrac.addEventListener('click', function () { startPaperAll(p, 'practice'); });
     right.appendChild(bPrac);
     var bMock = el('button', 'btn', '模拟考试');
-    bMock.title = '官方卷面 110 题（60 单选 + 10 多选 + 40 判断），限时 90 分钟，按 1/2/0.5 配分';
+    bMock.title = '从本套题库抽 110 题（60 单选 + 10 多选 + 40 判断），限时 90 分钟，按 1/2/0.5 配分';
     bMock.setAttribute('data-act', 'card-mock');
-    bMock.addEventListener('click', function () { startMockExam(); });
+    bMock.addEventListener('click', function () { startMockExam(p.id); });
     right.appendChild(bMock);
 
     card.appendChild(left);
@@ -1221,13 +1250,17 @@
   function viewHome2() {
     var node = cloneTpl('tpl-home2');
     var L = layout();
-    var p = PAPERS[0];
-    var st = paperStats(p);
-    var extN = 0;
-    PAPERS.slice(1).forEach(function (pp) { extN += pp.questions.length; });
 
     var nums = $('#h2Nums', node);
-    [['总题量', p.questions.length], ['单选', st.byType.single.total], ['多选', st.byType.multi.total], ['判断', st.byType.judge.total]]
+    /* 首页顶部是「全系统总量」，两套题库要合起来算，不能只报第一套 */
+    var sumType = { single: 0, multi: 0, judge: 0 };
+    PAPERS.forEach(function (pp) {
+      var pst = paperStats(pp);
+      sumType.single += pst.byType.single.total;
+      sumType.multi += pst.byType.multi.total;
+      sumType.judge += pst.byType.judge.total;
+    });
+    [['总题量', ALL.length], ['单选', sumType.single], ['多选', sumType.multi], ['判断', sumType.judge]]
       .forEach(function (x) {
         var d = el('div', 'h2-num');
         d.appendChild(el('b', null, String(x[1])));
@@ -1236,19 +1269,25 @@
       });
 
     var note = $('#h2Note', node);
+    var paperDesc = PAPERS.map(function (pp) {
+      return (pp.id === 'T' ? '官方题库' : pp.title) + ' ' + pp.questions.length + ' 题';
+    }).join(' · ');
     note.appendChild(el('span', 'h2-note-text',
-      '官方题库 ' + p.questions.length + ' 题，答案提取自原文【答案】标注' +
-      (extN ? '；另配 40% 预测题库 ' + extN + ' 题（自编，每题标注依据）' : '') +
-      '。如有更正可在「答案管理」粘贴覆盖。'));
+      '共 ' + ALL.length + ' 题，分 ' + PAPERS.length + ' 套：' + paperDesc +
+      '。模拟考试从所选题库抽 110 题；答案以题库原文为准，如有更正可在「答案管理」粘贴覆盖。'));
     var more = el('button', 'h2-note-more', '说明');
     more.addEventListener('click', function () {
       showModal('题库说明',
-        '【官方题库】2026 年广东省人工智能与机器人技能大赛（人工智能训练师赛项）初赛公布的 1445 题，共 ' + p.questions.length +
-        ' 题（单选 ' + st.byType.single.total + ' / 多选 ' + st.byType.multi.total + ' / 判断 ' + st.byType.judge.total +
-        '），答案提取自题库原文的【答案】标注，部分题目附知识点与解析。' +
-        (extN ? '【40% 预测题库】官方未公布的 40% 由专家组另出，这里按考纲方向自编 ' + extN +
-          ' 题，每题标注依据（标准条款 / 法规条文 / 教材口径），用于覆盖官方题库没涉及的知识点，与官方题库完全独立、互不影响进度。' : '') +
-        '若后续有官方更正，可在「答案管理」中粘贴覆盖，所有成绩与错题会按新答案重算。',
+        PAPERS.map(function (pp) {
+          var pst = paperStats(pp);
+          return '【' + (pp.id === 'T' ? '官方题库' : pp.title) + '】' + pp.questions.length +
+            ' 题（单选 ' + pst.byType.single.total + ' / 多选 ' + pst.byType.multi.total +
+            ' / 判断 ' + pst.byType.judge.total + '）' +
+            (pp.id === 'T' ? '，含知识点与解析' : '，答案以表格原文为准') + '。';
+        }).join('') +
+        '两套题库各自独立计进度、错题与成绩；模拟考试按你点的那套卷抽题（60 单选 + 10 多选 + 40 判断，限时 90 分钟）。' +
+        '练习支持整套练习 / 考试、按题型专项练、随机抽题；答错自动进错题本，慢答或难题答对进待抽查池。' +
+        '若发现答案有误，可在「答案管理」中粘贴覆盖，所有成绩与错题会按新答案重算。',
         '知道了', null);
     });
     note.appendChild(more);
@@ -1329,28 +1368,28 @@
   }
 
   /* 模拟考试抽题：还原初赛卷面 60 单选 + 10 多选 + 40 判断 = 110 题。
-     题源也照官方规则：60% 来自公开题库、40% 来自预测题库；某卷不够时由另一卷补齐，卷面题量恒定。 */
+     pid 指定抽哪一套：该卷优先抽满，题量不够才从其他卷补，卷面题量恒定。 */
   var MOCK_PLAN = [
-    { t: 'single', n: 60, pub: 36 },
-    { t: 'multi', n: 10, pub: 6 },
-    { t: 'judge', n: 40, pub: 24 }
+    { t: 'single', n: 60 },
+    { t: 'multi', n: 10 },
+    { t: 'judge', n: 40 }
   ];
-  function pickMock() {
+  function pickMock(pid) {
+    var main = mockPaper(pid);
     var byPub = { single: [], multi: [], judge: [] };
     var byExt = { single: [], multi: [], judge: [] };
-    PAPERS[0].questions.forEach(function (q) { byPub[q.t].push(q); });
-    PAPERS.slice(1).forEach(function (p) {
+    main.questions.forEach(function (q) { byPub[q.t].push(q); });
+    PAPERS.forEach(function (p) {
+      if (p.id === main.id) return;
       p.questions.forEach(function (q) { byExt[q.t].push(q); });
     });
     TYPES.forEach(function (t) { shuffle(byPub[t]); shuffle(byExt[t]); });
     var out = [];
     MOCK_PLAN.forEach(function (plan) {
       var need = plan.n;
-      var a = byPub[plan.t].splice(0, Math.min(plan.pub, need));
+      var a = byPub[plan.t].splice(0, Math.min(need, byPub[plan.t].length));
       need -= a.length;
-      var b = byExt[plan.t].splice(0, Math.min(need, byExt[plan.t].length));
-      need -= b.length;
-      if (need > 0) a = a.concat(byPub[plan.t].splice(0, Math.min(need, byPub[plan.t].length)));
+      var b = need > 0 ? byExt[plan.t].splice(0, Math.min(need, byExt[plan.t].length)) : [];
       out = out.concat(a, b);
     });
     return out;
@@ -1368,7 +1407,7 @@
     newRandom(pid);
   }
 
-  /* 全库随机：只随机本卷（官方卷 1445 题语义不变；预测卷单独随机自己那 300 题） */
+  /* 全库随机：只随机本卷（官方卷语义不变） */
   function newRandom(pid) {
     pid = pid || PAPERS[0].id;
     var pool = (BY_ID[pid] ? BY_ID[pid].questions : ALL).slice();
@@ -1500,8 +1539,8 @@
       sheetGrid.innerHTML = '';
       sheetChips.length = 0;
       sess.qs.forEach(function (q, i) {
-        /* 多卷时非官方卷的格子带卷前缀（S12），否则两卷 #1 在混排里分不清 */
-        var chipTxt = (PAPERS.length > 1 && q.pid !== 'T') ? q.pid + q.n : String(q.n);
+        /* 多卷时非官方卷的格子带卷前缀（F#12），否则两卷 #1 在混排里分不清 */
+        var chipTxt = (PAPERS.length > 1 && q.pid !== 'T') ? q.pid + '#' + q.n : String(q.n);
         if (mixedSheet && (i === 0 || sess.qs[i - 1].t !== q.t)) {
           /* 分隔元素不进 sheetChips，格子下标仍与 sess.qs 严格对齐 */
           var seg = el('div', 'sheet-seg', typeName(q.t) + ' ' + typeTotals[q.t]);
@@ -1919,11 +1958,21 @@
       if (sess.mode === 'practice') {
         var c = correctOf(q);
         if (c && L === c) {
+          var hadWrong = !!db.wrong[q.key];   /* v3.32.0：答对时也要让用户看见「记录还在」 */
           correctMark(q);   /* v3.21.1 答对不移出，只记订正底账 */
           spotOnCorrect(q, sess.mode);   /* v3.24.0 慢答/难题答对也进抽查池 */
+          if (hadWrong) {
+            var cw = db.wrong[q.key];
+            toast('✓ 答对了——错题本仍保留本题（累计错 ' + ((cw && cw.cnt) || 1) + ' 次，已记订正）');
+          }
           if (autoNext()) return; // 答对自动下一题
         } else if (c) { addWrong(q); noteOnWrong(q); queueWrongRepeat(q); }
         maybeAutoSubmit();  // 最后一题答完自动引导交卷
+      } else if (sess.mode === 'exam') {
+        /* v3.32.0 考试模式也即时落账（静默，不提示对错）：中途退出/刷新不丢错题；
+           之后把答案改成对的也不删——「错过就留」 */
+        var ce = correctOf(q);
+        if (ce && L !== ce) addWrong(q);
       }
       paintOptions();
       paintCard();
@@ -2452,7 +2501,7 @@
     var revBox = $('#review', node);
     var toggle = $('#revToggle', node);
     /* 逐题回顾：默认只渲染错题；正确题按 60 条一批展开。
-       1445 题整卷全量渲染会产生一万多个 DOM 节点，交卷时明显卡顿。 */
+       整卷全量渲染会产生大量 DOM 节点，交卷时明显卡顿。 */
     function revSource() {
       return s.qs.filter(function (q) {
         if (!revOnlyWrong) return true;
@@ -2542,7 +2591,7 @@
     }).join('');
     return '<!DOCTYPE html><html><head><meta charset="utf-8"><title>' + title + '</title></head>' +
       '<body style="font-family:\'Microsoft YaHei\',sans-serif;font-size:12pt;line-height:1.7;max-width:800px;margin:0 auto">' +
-      '<h2>' + title + '（' + qs.length + ' 题）· 人工智能训练师理论题库</h2>' + rows + '</body></html>';
+      '<h2>' + title + '（' + qs.length + ' 题）· 人工智能系统集成 · 理论题库</h2>' + rows + '</body></html>';
   }
   function downloadBlob(content, mime, filename) {
     var blob = new Blob([content], { type: mime });
@@ -2576,6 +2625,7 @@
     var filter = 'all';
     var reviewMode = false;
     var srcFilter = 'all';
+    var paperFilter = 'all';   /* v3.32.0 按题库筛选：只看官方题库 / 最后比赛题库的错题 */
     var sortMode = 'time';   /* time=最早错在前（默认）；cnt=错得最多在前；recent=最近错在前 */
 
     function allQs() {
@@ -2615,6 +2665,10 @@
     /* 场次筛选后的错题（保持 allQs 的 at 升序），列表和题型入口共用 */
     function srcQs() {
       var arr = allQs();
+      /* v3.32.0 题库筛选：两套题库的错题混在一本里，先按 pid 收窄 */
+      if (kind === 'wrong' && paperFilter !== 'all') {
+        arr = arr.filter(function (q) { return q.pid === paperFilter; });
+      }
       if (kind === 'wrong' && srcFilter !== 'all') {
         arr = arr.filter(function (q) {
           var o = originOf(q.key);
@@ -2672,6 +2726,7 @@
     function paint() {
       body.innerHTML = '';
       paintTypes();   /* 题数跟随场次筛选变化；练习回顾 tab 里整体隐藏 */
+      if (kind === 'wrong' && bankSel) fillBank();   /* 移除/新增错题后，题库下拉的题数同步 */
       if (reviewMode) {
         desc.textContent = '按交卷顺序回顾每一次练习的错题（带快照的练习才可回顾）。';
         reviewRows();
@@ -2681,7 +2736,8 @@
         var nSrc = Object.keys(db.wrong).filter(function (k) { return db.wrong[k] && db.wrong[k].src; }).length;
         var nFix = Object.keys(db.wrongFixed || {}).length;
         var sumAll = wrongSum() + fixedSum();
-        desc.textContent = '共 ' + allQs().length + ' 道，累计答错 ' + wrongSum(map) + ' 次' +
+        var scope = (paperFilter === 'all' ? '全部题库' : '「' + bankTitle(paperFilter) + '」');
+        desc.textContent = scope + '共 ' + visibleQs().length + ' 道，累计答错 ' + wrongSum(map) + ' 次' +
           (nSrc ? '，其中 ' + nSrc + ' 道来自其他设备的备份' : '') +
           '。答对后题会留在错题本并记一次订正（已订正 ' + nFix + ' 道，共 ' + sumAll + ' 次）；确认掌握了可手动移除。' +
           '每次交卷的错题可在上方「练习回顾」按次查看。';
@@ -2712,6 +2768,13 @@
             (cw.last ? '，最近一次 ' + fmtDate(cw.last) : '') +
             (cw.at ? '，第一次 ' + fmtDate(cw.at) : '');
           sub.appendChild(cb);
+          /* v3.32.0 已订正标记：答对过仍然留在错题本，这里直接显示订正次数 */
+          var fx = (db.wrongFixed || {})[q.key];
+          if (fx && fx.c) {
+            var fb = el('span', 'fix-badge', '已订正 ' + fx.c + ' 次');
+            fb.title = '答对过 ' + fx.c + ' 次；题仍保留在错题本（确认掌握可手动移除）';
+            sub.appendChild(fb);
+          }
         }
         /* 来自备份的错题显示来源标记 */
         if (kind === 'wrong' && map[q.key] && map[q.key].src) {
@@ -2736,7 +2799,9 @@
           beginSet([q], gidFull(q) + ' 单题重练', 'practice');
         });
         $('[data-act="row-del"]', row).addEventListener('click', function () {
-          delete map[q.key]; save(); paint();
+          delete map[q.key];
+          if (kind === 'wrong') db.wrongGone[q.key] = Date.now();   /* 墓碑：自愈补录不再补回 */
+          save(); paint();
           paintNav();   /* v3.16.0 这份列表也能移出错题本，顶栏计数同步 */
         });
         body.appendChild(row);
@@ -2785,6 +2850,7 @@
         tCur.classList.add('on'); tRev.classList.remove('on');
         filterRow.style.display = '';
         srcSel.style.display = '';
+        if (bankSel) bankSel.style.display = '';
         fillSrc();
         paint();
       });
@@ -2793,6 +2859,7 @@
         tRev.classList.add('on'); tCur.classList.remove('on');
         filterRow.style.display = 'none';
         srcSel.style.display = 'none';
+        if (bankSel) bankSel.style.display = 'none';
         paint();
       });
       tabRow.appendChild(tCur); tabRow.appendChild(tRev);
@@ -2836,6 +2903,36 @@
       fillSrc();
       srcSel.addEventListener('change', function () { srcFilter = srcSel.value; paint(); });
       $('.panel', node).insertBefore(srcSel, filterRow);
+
+      /* v3.32.0 按题库筛选：错题本现在是两套题库共用（官方题库 T + 最后比赛题库 F），
+         做完整套要能只看其中一套；列表、题型卡、重练、打印、导出都跟随这个筛选 */
+      var bankSel = document.createElement('select');
+      bankSel.className = 'src-select bank-select';
+      bankSel.title = '只看某一套题库的错题（列表/题型卡/重练/打印/导出同步）';
+      /* 用 var 定义而不是 function 声明：paint() 在外面也要调用它，
+         块级函数声明在严格模式下只在 if 块内可见（会报 fillBank is not defined） */
+      var fillBank = function () {
+        bankSel.innerHTML = '';
+        var all = document.createElement('option');
+        all.value = 'all';
+        all.textContent = '全部题库（' + Object.keys(db.wrong).length + ' 题）';
+        bankSel.appendChild(all);
+        PAPERS.forEach(function (p) {
+          var n = Object.keys(db.wrong).filter(function (k) {
+            var q = QMAP[k];
+            return q && q.pid === p.id;
+          }).length;
+          var op = document.createElement('option');
+          op.value = p.id;
+          op.textContent = p.title + '（' + n + ' 题）';
+          bankSel.appendChild(op);
+        });
+        if (paperFilter !== 'all' && !BY_ID[paperFilter]) paperFilter = 'all';
+        bankSel.value = paperFilter;
+      };
+      fillBank();
+      bankSel.addEventListener('change', function () { paperFilter = bankSel.value; paint(); });
+      $('.panel', node).insertBefore(bankSel, filterRow);
     }
 
     /* ---------- 按题型重练：四张卡（单选/多选/判断/全部），与平时练习页同一套 .mod-card ---------- */
@@ -2929,7 +3026,10 @@
     $('[data-act="list-clear"]', node).addEventListener('click', function () {
       if (!allQs().length) return;
       showModal('清空' + title + '？', '该操作不可撤销。', '清空', function () {
-        allQs().forEach(function (q) { delete map[q.key]; });
+        allQs().forEach(function (q) {
+          delete map[q.key];
+          if (kind === 'wrong') db.wrongGone[q.key] = Date.now();   /* 墓碑：别被自愈补录回来 */
+        });
         save(); paint();
       });
     });
@@ -3170,7 +3270,7 @@
       if (!w) { toast('浏览器拦截了弹窗，请允许弹窗后重试'); return; }
       w.document.write('<!DOCTYPE html><html><head><meta charset="utf-8"><title>我的笔记</title></head>' +
         '<body style="font-family:\'Microsoft YaHei\',sans-serif;font-size:12pt;line-height:1.7;max-width:800px;margin:0 auto">' +
-        '<h2>我的笔记（' + qs.length + ' 题）· 人工智能训练师理论题库</h2>' + rows + '</body></html>');
+        '<h2>我的笔记（' + qs.length + ' 题）· 人工智能系统集成 · 理论题库</h2>' + rows + '</body></html>');
       w.document.close();
       w.focus();
       setTimeout(function () { w.print(); }, 300);
@@ -3242,7 +3342,7 @@
       });
       $('[data-act="row-del"]', row).textContent = '移除';
       $('[data-act="row-del"]', row).addEventListener('click', function () {
-        if (db.wrong[k]) { delete db.wrong[k]; save(); paintNav(); }   /* v3.16.0 顶栏计数同步 */
+        if (db.wrong[k]) { delete db.wrong[k]; db.wrongGone[k] = Date.now(); save(); paintNav(); }   /* v3.16.0 顶栏计数同步；v3.32.0 写墓碑 */
         toast('已移出错题本');
       });
       body.appendChild(row);
@@ -3476,7 +3576,7 @@
       raw.split(/\r?\n/).forEach(function (line) {
         var t = line.trim();
         if (!t) return;
-        /* 允许题号带卷前缀（S12 / S#12）；前缀与当前选的卷不符＝无效行，避免把 S 题抄进 T 卷 */
+        /* 允许题号带卷前缀（如 T12 / T#12）；前缀与当前选的卷不符＝无效行，避免跨卷抄错 */
         var m = t.match(/^([A-Za-z])?#?(\d{1,4})\s*[\.:：\-]?\s*([A-Ha-h]+)$/) || t.match(/^([A-Za-z])?#?(\d{1,4})\s+([A-Ha-h\s]+)$/);
         if (!m) { bad++; return; }
         if (m[1] && m[1].toUpperCase() !== pid) { bad++; return; }
@@ -3598,6 +3698,7 @@
                     cnt: e.cnt || 1, last: e.last || e.at || Date.now(),
                     src: srcName, srcAt: pack.exportedAt || 0
                   };
+                  delete db.wrongGone[k];   /* 备份里有这道错题：撤掉本地墓碑，允许它重新出现 */
                   added++;
                 }
               });
@@ -3627,6 +3728,7 @@
               db = {
                 papers: d.papers || {}, wrong: db.wrong, fav: d.fav || {},
                 wrongFixed: mergedFixed,
+                wrongGone: db.wrongGone || {},
                 notes: mergedNotes,
                 spot: mergedSpot,
                 overrides: d.overrides || {}, history: d.history || [], settings: st
@@ -3660,7 +3762,7 @@
     });
     $('[data-act="key-reset-all"]', node).addEventListener('click', function () {
       showModal('重置全部进度？', '将清空题库的作答记录、错题本、收藏、笔记与历史成绩（答案修改也会清除）。', '全部清空', function () {
-        db.papers = {}; db.wrong = {}; db.wrongFixed = {}; db.fav = {}; db.notes = {}; db.history = []; db.overrides = {}; db.spot = {};
+        db.papers = {}; db.wrong = {}; db.wrongFixed = {}; db.wrongGone = {}; db.fav = {}; db.notes = {}; db.history = []; db.overrides = {}; db.spot = {};
         save(); lastResult = null; refresh(); toast('已重置');
       });
     });
