@@ -2111,7 +2111,7 @@
         var c8 = correctOf(q);
         if (c8 && sess.answers[q.key] !== c8) {
           if (L === c8) { favOnCorrect(q); return; }  /* v3.9.4 答错后点正确答案 → 只收藏不改正 */
-          toast('正确答案是 ' + (dispTag(q, c8) || c8) + '（已标绿），点绿色选项即可收藏'); return;
+          toast('正确答案是 ' + (dispTag(q, c8) || c8) + '（当前屏幕，已标绿），点绿色选项即可收藏'); return;
         }
         toast('本题已作答，可「清空本题」后重选'); return;
       }
@@ -2211,7 +2211,9 @@
         box.textContent = '✓ 回答正确' + (q.an ? '　📖 ' + q.an : '') + srcTxt;
       } else {
         box.classList.add('bad');
-        var txt = '✗ 回答错误，正确答案：' + (dispTag(q, c) || c).split('').join(' ');
+        /* v3.35.0 这里的字母是「当前屏幕顺序」的标签（乱序时与绿色项一致），
+           和错题本里的「原卷答案」是两套编号，必须写明，否则用户会以为是两回事 */
+        var txt = '✗ 回答错误，正确答案（按当前屏幕）：' + (dispTag(q, c) || c).split('').join(' ');
         /* 第 2 次错起才提示，第一次错不用吓人 */
         var nw = wrongCnt(q);
         if (nw >= 2) txt += '　🔁 本题已错 ' + nw + ' 次';
@@ -2950,7 +2952,7 @@
         $('.qtext', row).textContent = gidFull(q) + ' · ' + q.q;
         var c = correctOf(q);
         var sub = $('.qsub', row);
-        sub.textContent = c ? ('参考答案：' + c.split('').join(' ')) : '答案未收录';
+        sub.textContent = c ? ('原卷答案：' + c.split('').join(' ')) : '答案未收录';
         /* 累计答错次数：错得越多标得越重，一眼看出哪些是硬骨头 */
         if (kind === 'wrong') {
           var rec = mapOf()[q.key] || {};
@@ -3337,7 +3339,7 @@
         $('.qtext', row).textContent = gidFull(q) + ' · ' + q.q;
         var sub = $('.qsub', row);
         var c = correctOf(q);
-        sub.textContent = c ? ('参考答案：' + c.split('').join(' ')) : '答案未收录';
+        sub.textContent = c ? ('原卷答案：' + c.split('').join(' ')) : '答案未收录';
         var s = db.spot[q.key];
         var bits = [];
         if (s.r && s.r.slow) bits.push('🐢 慢答 ' + s.r.slow + ' 次');
@@ -3511,7 +3513,7 @@
         }).join('');
         return '<div style="border-bottom:1px dashed #ccc;padding:10px 0;page-break-inside:avoid">' +
           '<p style="margin:0 0 4px;font-weight:bold">#' + q.n + ' [' + typeName(q.t) + '] ' + escHtml(q.q) + '</p>' +
-          '<p style="margin:2px 0;color:#0f7a3d">参考答案：' + escHtml(c || '未收录') + '</p>' +
+          '<p style="margin:2px 0;color:#0f7a3d">原卷答案：' + escHtml(c || '未收录') + '</p>' +
           (n.t ? '<p style="margin:2px 0;color:#1e40af">📝 笔记：' + escHtml(n.t) + '</p>' : '') +
           (optHtml ? '<p style="margin:2px 0;color:#1e40af">📝 选项备注：</p>' + optHtml : '') +
           '</div>';
@@ -3580,7 +3582,7 @@
       $('.qtext', row).textContent = gidFull(q) + ' · ' + q.q;
       var c = correctOf(q);
       var subR = $('.qsub', row);
-      subR.textContent = c ? ('参考答案：' + c.split('').join(' ')) : '答案未收录';
+      subR.textContent = c ? ('原卷答案：' + c.split('').join(' ')) : '答案未收录';
       /* 回顾里也带累计次数：同一次错题里，哪些是反复错的能直接看出来 */
       var cntR = wrongCnt(q);
       if (cntR) {
