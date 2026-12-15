@@ -212,10 +212,13 @@
       delete st.answers[q.key];
       delete st.flags[q.key];
     });
+    /* v3.37.0 副本的独立作答键（原 key@r序号）一并清掉，否则重做后仍显示已答 */
+    Object.keys(st.answers).forEach(function (k) { if (k.indexOf('@r') >= 0) delete st.answers[k]; });
     if (st.sessions[mod]) {
       var ms = st.sessions[mod];
       ms.order = null; ms.idx = 0; ms.done = false; ms.score = null; ms.total = 0;
       ms.used = 0; ms.deadline = 0; ms.random = false; ms.at = 0;
+      ms.tally = {}; ms.repeats = {};
     }
     save();
   }
@@ -229,6 +232,7 @@
       var ms = st.sessions[m];
       ms.order = null; ms.idx = 0; ms.done = false; ms.score = null; ms.total = 0;
       ms.used = 0; ms.deadline = 0; ms.random = false; ms.at = 0;
+      ms.tally = {}; ms.repeats = {};
     });
     save();
   }
@@ -414,6 +418,10 @@
   }
 
   function cur() { return sess.qs[sess.idx]; }
+  /* v3.37.0 插队重练副本独立作答键：
+     原题始终用 q.key，副本（isRepeat）用「原 key@r序号」，各存各的答案。
+     副本答对只算副本，不改原题对错、分数、错题本状态；副本答错也只加错题次数。 */
+  function akey(q) { return (q && q.isRepeat) ? q.key + '@r' + (q._rn || 1) : ((q && q.key) || ''); }
 
   /* ---------------- session ---------------- */
   function enterQuiz(pid, mod, mode, st, ms, list) {
@@ -428,21 +436,28 @@
       /* 模块会话没定过（新模块）就跟随全局偏好：用户在整套模拟里开了乱序，
          切到多选题不该被悄悄关掉；自己点过开关的模块以模块自己的为准 */
       optShuffle: (ms.optShuffle == null ? !!db.settings.optShuffle : !!ms.optShuffle),
-      optSeed: ms.optSeed || (ms.optSeed = Date.now() % 1000000000)   /* 同一模块会话内排列固定 */
+      optSeed: ms.optSeed || (ms.optSeed = Date.now() % 1000000000),  /* 同一模块会话内排列固定 */
+      /* v3.37.0 tally / repeats 存进模块会话：刷新续做后交卷扫描不会把同一题再计一次错，
+         副本插入上限（3 次）也照旧生效 */
+      tally: ms.tally || (ms.tally = {}),
+      repeats: ms.repeats || (ms.repeats = {})
     };
     route = 'quiz';
     render();
   }
 
   /* v3.20.0 order → 题对象列表：order 里可能含插队产生的重复 key，
-     第二次及以后出现的克隆成 isRepeat 实例（否则同一引用无法区分原位/重练两次作答） */
+     第二次及以后出现的克隆成 isRepeat 实例（否则同一引用无法区分原位/重练两次作答）。
+     v3.37.0 每个副本按出现次序带 _rn（1 起），与 akey(q) 的作答键一一对应，刷新/续做后不变。 */
   function orderToList(order) {
     var list = [], seenK = {};
     (order || []).forEach(function (k) {
       var q = QMAP[k];
       if (!q) return;
-      if (seenK[k]) q = Object.assign({}, q, { isRepeat: true });
-      else seenK[k] = 1;
+      if (seenK[k]) {
+        q = Object.assign({}, q, { isRepeat: true, _rn: seenK[k] });
+        seenK[k] = seenK[k] + 1;
+      } else seenK[k] = 1;
       list.push(q);
     });
     return list;
@@ -467,6 +482,8 @@
       ms.random = !!cfg.random;
       ms.deadline = mode === 'exam' ? Date.now() + examLimit(qs.length) * 1000 : 0;
       ms.at = Date.now();
+      ms.tally = {};    /* v3.37.0 新会话：本场错题计数清零 */
+      ms.repeats = {};  /* v3.37.0 新会话：插队副本计数清零 */
     } else {
       if (!ms.total) ms.total = ms.order.length;
       ms.mode = mode;
@@ -592,13 +609,15 @@
   function resumeTemp() {
     var t = db.temp;
     if (!t || !t.order || !t.order.length) { toast('没有可恢复的练习'); return; }
-    /* order 里可能有插队产生的重复 key：第二次及以后出现的是重练实例，克隆并标记 */
+    /* order 里可能有插队产生的重复 key：第二次及以后出现的是重练副本，克隆并标 isRepeat + _rn */
     var qs = [], seenK = {};
     t.order.forEach(function (k) {
       var q = QMAP[k];
       if (!q) return;
-      if (seenK[k]) q = Object.assign({}, q, { isRepeat: true });
-      else seenK[k] = 1;
+      if (seenK[k]) {
+        q = Object.assign({}, q, { isRepeat: true, _rn: seenK[k] });
+        seenK[k] = seenK[k] + 1;
+      } else seenK[k] = 1;
       qs.push(q);
     });
     if (!qs.length) { db.temp = null; save(); toast('题目已失效，请重新开始'); return; }
@@ -716,6 +735,20 @@
     if (sess) { sess.tally = sess.tally || {}; sess.tally[q.key] = 1; }
     save();
     paintNav();   /* v3.16.0 同上：重复答错次数变化也实时反映到顶栏 */
+    return w.cnt;
+  }
+  /* v3.37.0 插队副本又答错：原题的错题记录已在错题本里，这次只把累计错次数 +1。
+     不走 addWrong：后者有「同一场同题只计一次」的 sess.tally 去重（防选错即记 + 交卷扫描重复），
+     而副本重练答错本身就是同一场里新发生的一次错，必须让用户看到次数涨。 */
+  function addWrongRepeat(q) {
+    var w = db.wrong[q.key];
+    if (!w) return addWrong(q);   /* 兜底：记录被外部清掉时仍按正常错题落账 */
+    var now = Date.now();
+    if (db.spot && db.spot[q.key]) { db.spot[q.key].pass = 0; db.spot[q.key].last = now; }
+    w.cnt = (w.cnt || 1) + 1;
+    w.last = now;
+    save();
+    paintNav();
     return w.cnt;
   }
   /* v3.33.0 答对＝订正完成：题从「待订正」移出，档案 db.wrongDone 留一条记录
@@ -1027,7 +1060,7 @@
       byType[q.t].total++;
       if (s && s.answers[q.key]) byType[q.t].done++;
     });
-    var done = s ? Object.keys(s.answers).length : 0;
+    var done = s ? Object.keys(s.answers).filter(function (k) { return k.indexOf('@r') < 0; }).length : 0;
     /* 本卷最高分：按百分制取历史最高。旧代码写死 total===100，
        而整套卷题量很大，条件永不成立 —— 徽标一直没显示过，这里一并修掉 */
     var best = null, bestPct = -1;
@@ -1217,7 +1250,7 @@
     var answered = 0;
     PAPERS.forEach(function (p) {
       var s = db.papers[p.id];
-      if (s) answered += Object.keys(s.answers).length;
+      if (s) answered += Object.keys(s.answers).filter(function (k) { return k.indexOf('@r') < 0; }).length;
     });
     var avg = null;
     if (db.history.length) {
@@ -1664,8 +1697,9 @@
     var pbars = $('#pbars', node);
 
     /* 按题型构建进度条（代替原来的题号格子） */
+    /* v3.37.0 进度分母只算原题：插队副本不算进度、不参与交卷计分 */
     var typeTotals = { single: 0, multi: 0, judge: 0 };
-    sess.qs.forEach(function (q) { typeTotals[q.t]++; });
+    sess.qs.forEach(function (q) { if (!q.isRepeat) typeTotals[q.t]++; });
     ['single', 'multi', 'judge'].forEach(function (t) {
       if (!typeTotals[t]) return;
       var row = el('div', 'pbar-row');
@@ -1692,7 +1726,7 @@
     function buildSheet() {
       /* 插题后题量变了：题型总数、分段标题、格子全部按最新 sess.qs 重算 */
       typeTotals = { single: 0, multi: 0, judge: 0 };
-      sess.qs.forEach(function (q) { typeTotals[q.t]++; });
+      sess.qs.forEach(function (q) { if (!q.isRepeat) typeTotals[q.t]++; });
       mixedSheet = ['single', 'multi', 'judge'].filter(function (t) { return typeTotals[t]; }).length > 1;
       sheetGrid.innerHTML = '';
       sheetChips.length = 0;
@@ -1748,15 +1782,8 @@
         sess.curKey = q.key;
         sess.qStartAt = nowTk;
       }
-      /* v3.20.0 插队重练的题第一次翻到时：自动清掉上次的错答案，给一次干净的重新作答。
-         答案按题 key 存（重练与原位共享一条记录），所以清掉后以重练的新作答为准——
-         这也正是练习的计分口径：这道题最终算你重练时答的。 */
-      if (sess.mode === 'practice' && q.isRepeat && !q.cleared) {
-        q.cleared = true;
-        delete sess.answers[q.key];
-        if (sess.pending) delete sess.pending[q.key];
-        if (sess.persist) save();
-      }
+      /* v3.37.0 副本有独立作答键（akey＝原 key@r序号），第一次翻到它天然是空的，
+         不再需要清原题答案——原题的对错/分数/错题本记录全程不受副本影响 */
       // 分类切换栏：单卷会话高亮当前模块；混合题组会话高亮当前题的题型
       $all('.jt', node).forEach(function (b) {
         var t = b.getAttribute('data-type');
@@ -1832,7 +1859,7 @@
       noteKey = q.key;
       /* v3.10.3 防剧透：本题还没作答时，笔记正文不直接亮出来（答题时一眼看到笔记就没得思考了）；
          要看要点下方「查看笔记」主动点开。已作答的题维持自动展示。 */
-      var answered = !!sess.answers[q.key];
+      var answered = !!sess.answers[akey(q)];
       var reveal = answered || noteRevealed[q.key] || sameEdit || !!open;
       var oc = Object.keys(optNotesOf(q)).length;   /* 选项备注条数 */
       var sn = srcNoteOf(q);                        /* 原卷笔记（W 卷兜底） */
@@ -1904,7 +1931,7 @@
       /* v3.10.3 防剧透：还没作答时，选项备注的只读蓝条不渲染；
          点「查看笔记」主动看过（noteRevealed）后整题笔记 + 选项备注一起可见，
          手机端没有 ✎，靠这个入口也能看到已写的选项备注。 */
-      var answered = !!sess.answers[q.key] || !!noteRevealed[q.key];
+      var answered = !!sess.answers[akey(q)] || !!noteRevealed[q.key];
       $all('.opt-note-add', opts).forEach(function (b) {
         b.classList.toggle('on', optEditing === b.getAttribute('data-letter'));
       });
@@ -1995,7 +2022,7 @@
       if (box) box.classList.toggle('has-note', !!n || oc > 0);
       var view = $('#noteView', node);
       if (view) {
-        var rv = !!sess.answers[q.key] || noteRevealed[q.key] || box.classList.contains('editing');
+        var rv = !!sess.answers[akey(q)] || noteRevealed[q.key] || box.classList.contains('editing');
         view.textContent = (n && rv) ? n.t : '';
         view.classList.toggle('hidden', !n || !rv);
       }
@@ -2021,8 +2048,9 @@
     // build answer card once —— 按题型固定分组（单选→多选→判断），cell 用 data-idx 对应题序
     function pendingOf(q) {
       if (!sess.pending) sess.pending = {};
-      if (sess.pending[q.key] == null) sess.pending[q.key] = sortedLetters(sess.answers[q.key] || '');
-      return sess.pending[q.key];
+      var k = akey(q);
+      if (sess.pending[k] == null) sess.pending[k] = sortedLetters(sess.answers[k] || '');
+      return sess.pending[k];
     }
 
     /* 练习模式答对后自动进入下一题；最后一题返回 false */
@@ -2041,11 +2069,10 @@
     function maybeAutoSubmit() {
       if (!sess || sess.mode !== 'practice' || sess.done) return;
       if (sess.idx !== sess.qs.length - 1) return;
-      /* v3.20.0 插队重复实例按 key 去重，未答数不翻倍 */
-      var seenK = {}, unanswered = 0;
+      /* v3.37.0 副本（isRepeat）不参与「未答」统计与自动交卷判断，只看原题 */
+      var unanswered = 0;
       sess.qs.forEach(function (q) {
-        if (seenK[q.key]) return;
-        seenK[q.key] = 1;
+        if (q.isRepeat) return;
         if (!sess.answers[q.key]) unanswered++;
       });
       if (!unanswered) {
@@ -2060,8 +2087,8 @@
        - 只在练习模式生效（考试不插：考卷题量与计分口径不能变）
        - 同一道题一场最多插 3 次（sess.repeats 计数），防止一直错一直插刷不完
        - 后面已经排了这道题的等待重练时不再重复插
-       - 插入的是题的浅拷贝（isRepeat 标记）：第一次翻到它时自动清掉上次的错答案，
-         让你重新选；错题本/笔记/收藏照常按原 key 走，答对不再移出错题本（v3.21.1，只记订正底账） */
+       - 插入的是题的浅拷贝（isRepeat + _rn 标记，v3.37.0 起副本有独立作答键 akey）：
+         副本答对只算副本，不改原题对错/分数/错题本；副本答错只累计错题次数并再排一个副本 */
     function queueWrongRepeat(q) {
       if (!sess || sess.mode !== 'practice' || sess.done) return;
       sess.repeats = sess.repeats || {};
@@ -2072,7 +2099,7 @@
       }
       var lo = Math.min(sess.idx + 2, sess.qs.length);   /* 至少隔一题再出现 */
       var pos = lo + Math.floor(Math.random() * (sess.qs.length + 1 - lo));
-      sess.qs.splice(pos, 0, Object.assign({}, q, { isRepeat: true }));
+      sess.qs.splice(pos, 0, Object.assign({}, q, { isRepeat: true, _rn: n + 1 }));
       sess.repeats[q.key] = n + 1;
       if (sess.persist && sess.ms) { sess.ms.order = sess.qs.map(function (x) { return x.key; }); }
       persistPos();   /* 中途刷新/离开：插队结果随断点一起存 */
@@ -2080,7 +2107,41 @@
       paintCard();
       var qn = $('#qNo', node);   /* 「第 x / N 题」的总数也要跟着变 */
       if (qn) qn.textContent = '第 ' + (sess.idx + 1) + ' / ' + sess.qs.length + ' 题';
-      toast('🔁 答错了——这道题已排到后面第 ' + (pos + 1) + ' 题，稍后再来一遍');
+      toast('🔁 答错了——这道题已排到后面第 ' + (pos + 1) + ' 题再练一遍（副本，不改原题对错）');
+    }
+
+    /* v3.37.0 练习模式判分落账（原题 / 插队副本分开算）：
+       原题答对＝订正完成（移出待订正进档案）；原题答错＝进错题本 + 排重练副本；
+       副本答对＝只算副本答对，不改原题对错、分数、错题本状态；
+       副本答错＝累计错题次数（进错题本）+ 再排一个副本。
+       返回 true 表示已自动翻到下一题（或已到卷末，由调用方 maybeAutoSubmit），调用方直接 return。 */
+    function practiceJudge(q, v) {
+      var c = correctOf(q);
+      if (!c) return false;
+      if (q.isRepeat) {
+        if (v === c) {
+          toast('✓ 副本答对了（第 ' + (q._rn || 1) + ' 次重练）——原题仍记错，错题本里保留');
+          return autoNext();
+        }
+        addWrongRepeat(q);
+        noteOnWrong(q);
+        queueWrongRepeat(q);
+        return false;
+      }
+      if (v === c) {
+        var hadWrong = !!db.wrong[q.key];
+        var hadCnt = hadWrong ? (db.wrong[q.key].cnt || 1) : 0;
+        correctMark(q);   /* v3.33.0 答对＝订正完成：移出待订正，档案留记录 */
+        spotOnCorrect(q, sess.mode);   /* v3.24.0 慢答/难题答对也进抽查池 */
+        if (hadWrong) {
+          toast('✓ 答对了——本题已订正移出错题本（累计错过 ' + hadCnt + ' 次），记录留在「已订正」里');
+        }
+        return autoNext();
+      }
+      addWrong(q);
+      noteOnWrong(q);
+      queueWrongRepeat(q);
+      return false;
     }
 
     function choose(i) {
@@ -2091,15 +2152,15 @@
         var next = pendingOf(q);
         next = next.indexOf(L) >= 0 ? next.replace(L, '') : sortedLetters(next + L);
         /* v3.11.5 判分后锁定：点绿色正确答案＝收藏，点其他一律不改状态 */
-        if (sess.mode === 'practice' && sess.answers[q.key]) {
+        if (sess.mode === 'practice' && sess.answers[akey(q)]) {
           var c9 = correctOf(q);
-          if (c9 && sess.answers[q.key] !== c9) {
+          if (c9 && sess.answers[akey(q)] !== c9) {
             if (c9.indexOf(L) >= 0) { favOnCorrect(q); return; }
             toast('本题已判分，选项已锁定（点绿色正确答案可收藏）'); return;
           }
           toast('本题已作答，可「清空本题」后重选'); return;
         }
-        sess.pending[q.key] = next;
+        sess.pending[akey(q)] = next;
         if (sess.mode === 'exam') {
           setAnswer(q, next);
         }
@@ -2108,9 +2169,9 @@
         if (sess.mode === 'exam') { paintNote(false); paintOptNotes(); }  /* exam 作答后笔记切到可见 */
         return;
       }
-      if (sess.mode === 'practice' && sess.answers[q.key]) {
+      if (sess.mode === 'practice' && sess.answers[akey(q)]) {
         var c8 = correctOf(q);
-        if (c8 && sess.answers[q.key] !== c8) {
+        if (c8 && sess.answers[akey(q)] !== c8) {
           if (L === c8) { favOnCorrect(q); return; }  /* v3.9.4 答错后点正确答案 → 只收藏不改正 */
           toast('正确答案是 ' + (dispTag(q, c8) || c8) + '（当前屏幕，已标绿），点绿色选项即可收藏'); return;
         }
@@ -2118,17 +2179,7 @@
       }
       setAnswer(q, L);
       if (sess.mode === 'practice') {
-        var c = correctOf(q);
-        if (c && L === c) {
-          var hadWrong = !!db.wrong[q.key];
-          var hadCnt = hadWrong ? (db.wrong[q.key].cnt || 1) : 0;
-          correctMark(q);   /* v3.33.0 答对＝订正完成：移出待订正，档案留记录 */
-          spotOnCorrect(q, sess.mode);   /* v3.24.0 慢答/难题答对也进抽查池 */
-          if (hadWrong) {
-            toast('✓ 答对了——本题已订正移出错题本（累计错过 ' + hadCnt + ' 次），记录留在「已订正」里');
-          }
-          if (autoNext()) return; // 答对自动下一题
-        } else if (c) { addWrong(q); noteOnWrong(q); queueWrongRepeat(q); }
+        if (practiceJudge(q, L)) return;
         maybeAutoSubmit();  // 最后一题答完自动引导交卷
       } else if (sess.mode === 'exam') {
         /* v3.32.0 考试模式也即时落账（静默，不提示对错）：中途退出/刷新不丢错题；
@@ -2144,8 +2195,8 @@
     }
 
     function setAnswer(q, v) {
-      if (v) sess.answers[q.key] = sortedLetters(v);
-      else delete sess.answers[q.key];
+      if (v) sess.answers[akey(q)] = sortedLetters(v);
+      else delete sess.answers[akey(q)];
       if (sess.persist) save();
     }
 
@@ -2172,7 +2223,7 @@
 
     function paintOptions() {
       var q = cur();
-      var a = sess.answers[q.key] || '';
+      var a = sess.answers[akey(q)] || '';
       var c = correctOf(q);
       var showKey = sess.mode === 'practice' && !!a;
       var pending = (sess.mode === 'practice' && q.t === 'multi') ? pendingOf(q) : a;
@@ -2191,14 +2242,14 @@
       });
       var b = $('[data-act="confirm-multi"]', node);
       /* v3.11.5 只有未作答时显示「确认作答」；判分后按钮隐藏，不可重选 */
-      var needConfirm = sess.mode === 'practice' && q.t === 'multi' && !sess.answers[q.key];
+      var needConfirm = sess.mode === 'practice' && q.t === 'multi' && !sess.answers[akey(q)];
       b.classList.toggle('hidden', !needConfirm);
     }
 
     function paintFeedback() {
       var box = $('#qFeedback', node);
       var q = cur();
-      var a = sess.answers[q.key] || '';
+      var a = sess.answers[akey(q)] || '';
       if (sess.mode !== 'practice' || !a) { box.classList.add('hidden'); return; }
       var c = correctOf(q);
       /* 预测题带 src（标准条款 / 法规 / 教材口径），官方题没有这个字段，显示完全不受影响 */
@@ -2229,8 +2280,7 @@
       /* v3.20.0 插队后同一题出现多次：计数按 key 去重，不然已答数会翻倍 */
       var seenK = {};
       sess.qs.forEach(function (q) {
-        if (seenK[q.key]) return;
-        seenK[q.key] = 1;
+        if (q.isRepeat) return;   /* v3.37.0 副本不计进度：进度只看原题 */
         var d = !!sess.answers[q.key];
         if (d) { done++; byT[q.t]++; }
         if (sess.flags[q.key]) flag++;
@@ -2249,7 +2299,7 @@
       $('#infoFlag', node).textContent = String(flag);
       var infN = $('#infoNote', node);
       if (infN) infN.textContent = String(noted);
-      $('#infoLeft', node).textContent = String(sess.qs.length - done);
+      $('#infoLeft', node).textContent = String(sess.qs.filter(function (q) { return !q.isRepeat; }).length - done);
       $('#cardProgress', node).textContent = done + '/' + sess.qs.length;
       paintSheet();
     }
@@ -2258,7 +2308,7 @@
       var practice = sess.mode === 'practice';
       for (var i = 0; i < sess.qs.length; i++) {
         var q = sess.qs[i];
-        var a = sess.answers[q.key];
+        var a = sess.answers[akey(q)];
         var cls = 'sheet-chip';
         if (a) {
           var c = practice ? correctOf(q) : null;
@@ -2290,8 +2340,8 @@
     });
     $('[data-act="clear"]', node).addEventListener('click', function () {
       var q = cur();
-      delete sess.answers[q.key];
-      if (sess.pending) delete sess.pending[q.key];
+      delete sess.answers[akey(q)];
+      if (sess.pending) delete sess.pending[akey(q)];
       if (sess.persist) save();
       delete noteRevealed[q.key];   /* 清空本题＝回到未作答：笔记重新藏起来，防剧透 */
       $('#qNote', node).classList.remove('editing');   /* 编辑框也收起，否则 paintNote 会按「正在编辑」继续显示 */
@@ -2387,7 +2437,7 @@
       var q = cur();
       var v = pendingOf(q);
       if (!v) { toast('请先选择至少一个选项'); return; }
-      var prev = sess.answers[q.key] || '';
+      var prev = sess.answers[akey(q)] || '';
       var c = correctOf(q);
       /* v3.9.4 已答错的多选：重选后再确认，若选中的正是正确答案 → 只收藏不改正
          （答案保持原错项、错题本保留、停在原题），与单选点绿色答案行为一致 */
@@ -2396,11 +2446,7 @@
         return;
       }
       setAnswer(q, v);
-      if (c && v === c) {
-        correctMark(q);   /* v3.21.1 答对不移出，只记订正底账 */
-        spotOnCorrect(q, sess.mode);   /* v3.24.0 慢答/难题答对也进抽查池 */
-        if (autoNext()) return; // 多选确认后答对自动下一题
-      } else if (c) { addWrong(q); noteOnWrong(q); queueWrongRepeat(q); }
+      if (practiceJudge(q, v)) return;   /* v3.37.0 原题/副本分开落账（见 practiceJudge） */
       paintOptions(); paintCard(); paintFeedback();
       paintNote(false); paintOptNotes();   /* 已作答：笔记切到可见 */
       maybeAutoSubmit();  // 最后一题答完自动引导交卷
@@ -2555,8 +2601,12 @@
   function confirmSubmit() {
     /* v3.11.1 未答题跳转：交卷确认弹窗里列出所有没答的题号，点一下直接跳到那题继续作答 */
     var un = [];
-    sess.qs.forEach(function (q, i) { if (!sess.answers[q.key]) un.push(i); });
-    var msg = '共 ' + sess.qs.length + ' 题，已答 ' + (sess.qs.length - un.length) + ' 题';
+    sess.qs.forEach(function (q, i) {
+      if (q.isRepeat) return;   /* v3.37.0 副本不参与交卷扣分，不列未答 */
+      if (!sess.answers[q.key]) un.push(i);
+    });
+    var origN = sess.qs.filter(function (q) { return !q.isRepeat; }).length;   /* v3.37.0 副本不算题量 */
+    var msg = '共 ' + origN + ' 题，已答 ' + (origN - un.length) + ' 题';
     if (un.length) msg += '，还有 ' + un.length + ' 题未作答（按错处理），点下方题号可跳过去作答';
     msg += '。交卷后即可查看答案与解析。';
     showModal('确认交卷？', msg, '交卷', function () { evaluateAndFinish(false); });
@@ -2598,6 +2648,7 @@
       s.ms.at = Date.now();
     }
     s.qs.forEach(function (q) {
+      if (q.isRepeat) return;   /* v3.37.0 副本不扫：原题错已记，副本对不能把原题订正/把分改对 */
       var c = correctOf(q), a = s.answers[q.key] || '';
       if (!c || !a) return;
       if (a === c) { correctMark(q); spotOnCorrect(q, s.mode); }   /* v3.24.0 交卷扫描同样过抽查判定（exam 只判难题） */
@@ -2605,7 +2656,10 @@
     });
     if (s.persist) {
       var snap = {};
-      s.qs.forEach(function (q) { if (s.answers[q.key]) snap[q.key] = s.answers[q.key]; });
+      s.qs.forEach(function (q) {
+        if (q.isRepeat) return;   /* v3.37.0 快照只存原题作答 */
+        if (s.answers[q.key]) snap[q.key] = s.answers[q.key];
+      });
       db.history.push({
         pid: s.pid, mod: s.mod || null, mode: s.mode, score: r.score, total: r.total,
         at: Date.now(), used: Math.round(used), random: !!s.random, snap: snap,
@@ -2668,6 +2722,7 @@
        整卷全量渲染会产生大量 DOM 节点，交卷时明显卡顿。 */
     function revSource() {
       return s.qs.filter(function (q) {
+        if (q.isRepeat) return false;   /* v3.37.0 副本只是重练过程，不进成绩回顾 */
         if (!revOnlyWrong) return true;
         var c = correctOf(q), a = s.answers[q.key] || '';
         return !c || a !== c;
@@ -4118,7 +4173,7 @@
       /* v3.11.6 判分后回车＝下一题：原先会直接弹「确认交卷？（还有 N 题未作答）」，
          刚判完分顺手回车就误触交卷，练习节奏被打断 */
       var qe = cur();
-      if (sess.mode === 'practice' && sess.answers[qe.key]) {
+      if (sess.mode === 'practice' && sess.answers[akey(qe)]) {
         var nb3 = $('[data-act="next"]');
         if (nb3) nb3.click();
         return;
